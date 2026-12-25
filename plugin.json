@@ -1,0 +1,88 @@
+{
+  "id": "knigavuhe",
+  "name": "Книга в ухе",
+  "version": "1.0.0",
+  "description": "Аудиокниги с knigavuhe.org напрямую на колонке: поиск, главы, обложки, сохранение позиции, умный возврат и голосовое управление.",
+  "author": "Moby812",
+  "homepage": "https://github.com/Moby812/yajarvis-plugin-knigavuhe",
+  "kind": "lua",
+  "main": "main.lua",
+  "api": 1,
+  "category": "media",
+  "icon": "music",
+  "min_core": "0.11.0",
+  "reboot_on_update": false,
+  "provides": [
+    "music",
+    "tools",
+    "commands"
+  ],
+  "permissions": [
+    "tools",
+    "commands",
+    "network",
+    "storage",
+    "timers"
+  ],
+  "network_allow": [
+    "knigavuhe.org",
+    "*.knigavuhe.org"
+  ],
+  "settings": [
+    {
+      "key": "pause_rewind_sec",
+      "label": "Умный возврат после паузы",
+      "type": "number",
+      "min": 0,
+      "max": 60,
+      "step": 1,
+      "unit": " с",
+      "default": 5,
+      "hint": "На сколько секунд отматывать назад при возобновлении книги после паузы, чтобы не потерять начало фразы."
+    },
+    {
+      "key": "seek_step_sec",
+      "label": "Шаг голосовой перемотки",
+      "type": "number",
+      "min": 5,
+      "max": 120,
+      "step": 5,
+      "unit": " с",
+      "default": 30,
+      "hint": "На сколько секунд перематывать вперёд или назад по голосовой команде без указания времени."
+    },
+    {
+      "key": "volume",
+      "label": "Громкость аудиокниг",
+      "type": "number",
+      "min": 10,
+      "max": 100,
+      "step": 5,
+      "unit": "%",
+      "default": 100,
+      "hint": "Дополнительный множитель к общей громкости музыки колонки."
+    },
+    {
+      "key": "preferred_reader",
+      "label": "Любимый чтец (необязательно)",
+      "type": "text",
+      "default": "",
+      "required": false,
+      "hint": "Например: Александр Клюквин. Книги в озвучке этого чтеца будут подниматься выше в поиске."
+    }
+  ],
+  "actions": [
+    {
+      "id": "add-book",
+      "label": "Добавить книгу по ссылке или ID"
+    },
+    {
+      "id": "continue-book",
+      "label": "Продолжить последнюю книгу"
+    },
+    {
+      "id": "check",
+      "label": "Проверить доступ к сайту"
+    }
+  ]
+}
