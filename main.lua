@@ -194,12 +194,29 @@ local function empty_track()
   }
 end
 
+local CLOCK_DISPLAY_MODES = {
+  ["Как в настройках колонки"] = "",
+  ["Часы"] = "off",
+  ["От начала главы"] = "elapsed",
+  ["До конца главы"] = "remaining",
+  ["От начала книги"] = "total_elapsed",
+  ["До конца книги"] = "total_remaining",
+  default = "",
+  off = "off",
+  elapsed = "elapsed",
+  remaining = "remaining",
+  total_elapsed = "total_elapsed",
+  total_remaining = "total_remaining",
+}
+
 local cfg = {
   pause_rewind_sec = 5,
   seek_step_sec = 30,
   volume_pct = 100,
   preferred_reader = "",
   speaker_bookmarks = false,
+  clock_display_mode = "total_remaining",
+  clock_show_chapter = true,
 }
 
 local state = {
@@ -1180,12 +1197,21 @@ local function remote_state()
     end
     local ch_total = (bd and type(bd.chapters) == "table" and #bd.chapters)
       or (rec and tonumber(rec.chapter_count) or 0)
-    if state.chapter_idx > 0 then
-      res.chapter = state.chapter_idx
+    if cfg.clock_show_chapter then
+      if state.chapter_idx > 0 then
+        res.chapter = state.chapter_idx
+      end
+      if ch_total > 0 then
+        res.chapters = ch_total
+      end
     end
-    if ch_total > 0 then
-      res.chapters = ch_total
+    local disp = {
+      chapter = cfg.clock_show_chapter == true,
+    }
+    if cfg.clock_display_mode ~= "" then
+      disp.mode = cfg.clock_display_mode
     end
+    res.display = disp
   end
   return res
 end
@@ -1827,6 +1853,13 @@ local function apply_settings(s)
   if not cfg.speaker_bookmarks then
     state.active_speaker_id = ""
   end
+  local raw_disp = trim(s.clock_display)
+  if raw_disp == "" then
+    cfg.clock_display_mode = "total_remaining"
+  else
+    cfg.clock_display_mode = CLOCK_DISPLAY_MODES[raw_disp] or ""
+  end
+  cfg.clock_show_chapter = s.clock_show_chapter ~= false
   apply_audio_gain()
   update_status_badge()
 end

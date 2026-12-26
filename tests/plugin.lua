@@ -341,6 +341,7 @@ assert(rep.state.playing == true and state.chapter_idx == 1 and state.pos == 0)
 assert(rep.state.dur == 300.5, "expected chapter dur 300.5, got " .. tostring(rep.state.dur))
 assert(rep.state.total_pos == 0 and rep.state.total_dur == 540.5, "expected total 0/540.5, got " .. tostring(rep.state.total_pos) .. "/" .. tostring(rep.state.total_dur))
 assert(rep.state.chapter == 1 and rep.state.chapters == 2, "expected chapter 1/2")
+assert(rep.state.display and rep.state.display.mode == "total_remaining" and rep.state.display.chapter == true)
 assert(audio_plays[#audio_plays].url:find("hash1_v1", 1, true))
 
 -- Advance time & simulate pause -> smart rewind by 5s
@@ -522,6 +523,24 @@ command("следующая глава", ctx_alice)
 assert(remote_state().active == true and remote_state().playing == true)
 flush_timers()
 assert(state.book_id == "5230")
+halt(false)
+
+-- 9. Plugin clock display override settings (mode + chapter toggle)
+configure({
+  pause_rewind_sec = 5, seek_step_sec = 30, volume = 100, preferred_reader = "", speaker_bookmarks = false,
+  clock_display = "Как в настройках колонки", clock_show_chapter = false,
+})
+music({ op = "play_playlist", args = { id = "book:5230", index = 0 } })
+local st_def = remote_state()
+assert(st_def.display and st_def.display.mode == nil and st_def.display.chapter == false)
+assert(st_def.chapter == nil and st_def.chapters == nil, "chapters should be hidden when clock_show_chapter=false")
+configure({
+  pause_rewind_sec = 5, seek_step_sec = 30, volume = 100, preferred_reader = "", speaker_bookmarks = false,
+  clock_display = "От начала главы", clock_show_chapter = true,
+})
+local st_ov = remote_state()
+assert(st_ov.display and st_ov.display.mode == "elapsed" and st_ov.display.chapter == true)
+assert(st_ov.chapter == 1 and st_ov.chapters == 2)
 halt(false)
 
 print("All knigavuhe plugin tests passed!")
