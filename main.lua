@@ -5,6 +5,7 @@ local SITE = "https://knigavuhe.org"
 local BOOK_URL_TTL_MS = 20 * 60 * 60 * 1000 -- обновлять кэш ссылок на MP3 раз в 20 часов (на сайте ~66 ч)
 local CATALOG_TTL_MS = 15 * 60 * 1000
 local PROGRESS_SAVE_INTERVAL_MS = 10 * 1000
+local CHAPTER_BANNER_MS = 3 * 1000
 local MAX_SAVED_BOOKS = 60
 local MAX_HISTORY = 30
 local MAX_SPEAKERS = 16
@@ -237,6 +238,7 @@ local state = {
   sleep_until_ms = 0,
   sleep_end_of_chapter = false,
   sleep_is_auto = false,
+  chapter_banner_until_ms = 0,
   active_speaker_id = "",
   -- Persistent data (jarvis.store)
   books = {}, -- map[book_id] = saved record
@@ -1167,13 +1169,28 @@ local function arm_default_sleep()
   end
 end
 
+local function format_chapter_banner(current, total)
+  if current <= 99 and total <= 99 then
+    return string.format("%d-%d", current, total)
+  end
+  return "c" .. tostring(math.min(999, current))
+end
+
+local function trigger_chapter_banner()
+  if cfg.clock_show_chapter and cfg.clock_display_mode ~= "off" then
+    state.chapter_banner_until_ms = jarvis.now() + CHAPTER_BANNER_MS
+  else
+    state.chapter_banner_until_ms = 0
+  end
+end
+
 local function remote_state()
   local active = is_active()
   if state.phase == "playing" and jarvis.audio then
     local ok_a, ast = pcall(jarvis.audio.state)
     if ok_a and type(ast) == "table" and tonumber(ast.generation) == state.audio_gen and ast.playing then
       local live_pos = tonumber(ast.pos)
-      if live_pos and live_pos >= 0 then
+      if live_pos and live_pos > (state.pos or 0) then
         state.pos = live_pos
       end
       local live_dur = tonumber(ast.dur)
@@ -1228,11 +1245,21 @@ local function remote_state()
         res.chapters = ch_total
       end
     end
+    -- Плагин сам решает, когда показать номер главы: только на 3 с при запуске,
+    -- возобновлении и смене главы (через display.text), без циклического мельтешения.
     local disp = {
-      chapter = cfg.clock_show_chapter == true,
+      chapter = false,
     }
     if cfg.clock_display_mode ~= "" then
       disp.mode = cfg.clock_display_mode
+    end
+    if cfg.clock_show_chapter
+      and cfg.clock_display_mode ~= "off"
+      and state.chapter_idx > 0
+      and ch_total > 0
+      and jarvis.now() < (state.chapter_banner_until_ms or 0)
+    then
+      disp.text = format_chapter_banner(state.chapter_idx, ch_total)
     end
     res.display = disp
   end
@@ -1323,6 +1350,7 @@ local function halt(pause)
   state.sleep_until_ms = 0
   state.sleep_end_of_chapter = false
   state.sleep_is_auto = false
+  state.chapter_banner_until_ms = 0
   if pause and is_active() and state.book_id ~= "" then
     state.phase = "paused"
   else
@@ -1353,6 +1381,7 @@ local function start_chapter(book_data, chapter_idx, start_sec, speaker_id, spea
 
   local pct = compute_book_progress_pct(book_data, idx, sec)
   local tr = build_chapter_track(book_data, ch, pct)
+  local should_show_chapter = (not is_playing()) or (state.book_id ~= book_data.id) or (state.chapter_idx ~= idx)
 
   if speaker_id ~= nil then
     state.active_speaker_id = cfg.speaker_bookmarks and trim(speaker_id) or ""
@@ -1367,6 +1396,9 @@ local function start_chapter(book_data, chapter_idx, start_sec, speaker_id, spea
   state.track = tr
   state.phase = "buffering"
   state.error = ""
+  if should_show_chapter then
+    trigger_chapter_banner()
+  end
 
   if cfg.speaker_bookmarks and state.active_speaker_id ~= "" then
     upsert_book_record(book_data, {})
@@ -1893,6 +1925,9 @@ local function apply_settings(s)
     cfg.clock_display_mode = CLOCK_DISPLAY_MODES[raw_disp] or ""
   end
   cfg.clock_show_chapter = s.clock_show_chapter ~= false
+  if not cfg.clock_show_chapter or cfg.clock_display_mode == "off" then
+    state.chapter_banner_until_ms = 0
+  end
   local prev_sleep = cfg.default_sleep_min
   cfg.default_sleep_min = clamp(math.floor(tonumber(s.default_sleep_min) or 0), 0, 180)
   if is_playing() then

@@ -351,16 +351,17 @@ assert(rep.state.playing == true and state.chapter_idx == 1 and state.pos == 0)
 assert(rep.state.dur == 300.5, "expected chapter dur 300.5, got " .. tostring(rep.state.dur))
 assert(rep.state.total_pos == 0 and rep.state.total_dur == 540.5, "expected total 0/540.5, got " .. tostring(rep.state.total_pos) .. "/" .. tostring(rep.state.total_dur))
 assert(rep.state.chapter == 1 and rep.state.chapters == 2, "expected chapter 1/2")
-assert(rep.state.display and rep.state.display.mode == "total_remaining" and rep.state.display.chapter == true)
+assert(rep.state.display and rep.state.display.mode == "total_remaining" and rep.state.display.chapter == false and rep.state.display.text == "1-2")
 assert(audio_plays[#audio_plays].url:find("hash1_v1", 1, true))
 
--- Advance time & simulate pause -> smart rewind by 5s
+-- Advance time & simulate pause -> smart rewind by 5s (banner cleared after 3s)
 audio_state.pos = 120
 clock = clock + 15000
 on_tick()
 assert(state.books["5230"].pos == 120)
 local st_ch1 = remote_state()
 assert(st_ch1.pos == 120 and st_ch1.total_pos == 120 and st_ch1.total_dur == 540.5 and st_ch1.chapter == 1 and st_ch1.chapters == 2)
+assert(st_ch1.display and st_ch1.display.text == nil and st_ch1.display.chapter == false, "chapter banner must stop after 3s")
 
 music({ op = "pause" })
 assert(state.phase == "paused" and state.pos == 115, "pause should rewind 5s, got " .. tostring(state.pos))
@@ -549,8 +550,17 @@ configure({
   clock_display = "От начала главы", clock_show_chapter = true,
 })
 local st_ov = remote_state()
-assert(st_ov.display and st_ov.display.mode == "elapsed" and st_ov.display.chapter == true)
+assert(st_ov.display and st_ov.display.mode == "elapsed" and st_ov.display.chapter == false and st_ov.display.text == nil)
 assert(st_ov.chapter == 1 and st_ov.chapters == 2)
+-- Same-chapter seek does not re-flash chapter banner
+clock = clock + 5000
+music({ op = "seek", args = { delta = 15 } })
+assert(remote_state().display.text == nil, "same-chapter seek must not re-flash chapter")
+-- Switching chapter flashes new chapter banner for 3s, then clears
+music({ op = "next" })
+assert(remote_state().display.text == "2-2", "chapter switch should flash 2-2")
+clock = clock + 3500
+assert(remote_state().display.text == nil, "chapter banner must clear after 3s")
 halt(false)
 
 -- 10. Default auto-sleep timer (off by default; auto-arms on play/resume, does not reset on chapter change)
