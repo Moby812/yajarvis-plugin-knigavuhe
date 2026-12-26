@@ -1,16 +1,16 @@
 {
   "id": "knigavuhe",
   "name": "Книга в ухе",
-  "version": "1.0.0",
-  "description": "Аудиокниги с knigavuhe.org напрямую на колонке: поиск, главы, обложки, сохранение позиции, умный возврат и голосовое управление.",
+  "version": "1.1.0",
+  "description": "Аудиокниги с knigavuhe.org напрямую на колонке: поиск, главы, обложки, прогресс на часах, сохранение позиции, умный возврат и голосовое управление.",
   "author": "Moby812",
   "homepage": "https://github.com/Moby812/yajarvis-plugin-knigavuhe",
   "kind": "lua",
   "main": "main.lua",
   "api": 1,
   "category": "media",
-  "icon": "music",
-  "min_core": "0.11.0",
+  "icon": "icon.svg",
+  "min_core": "0.11.6",
   "reboot_on_update": false,
   "provides": [
     "music",
@@ -22,7 +22,8 @@
     "commands",
     "network",
     "storage",
-    "timers"
+    "timers",
+    "dialog"
   ],
   "network_allow": [
     "knigavuhe.org",
@@ -69,6 +70,13 @@
       "default": "",
       "required": false,
       "hint": "Например: Александр Клюквин. Книги в озвучке этого чтеца будут подниматься выше в поиске."
+    },
+    {
+      "key": "speaker_bookmarks",
+      "label": "Раздельные закладки по голосу",
+      "type": "bool",
+      "default": false,
+      "hint": "Если в панели настроено узнавание голосов, при голосовых командах запоминается отдельная последняя книга и позиция для каждого человека."
     }
   ],
   "actions": [

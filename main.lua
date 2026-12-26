@@ -7,6 +7,8 @@ local CATALOG_TTL_MS = 15 * 60 * 1000
 local PROGRESS_SAVE_INTERVAL_MS = 10 * 1000
 local MAX_SAVED_BOOKS = 60
 local MAX_HISTORY = 30
+local MAX_SPEAKERS = 16
+local MAX_SPEAKER_BOOKS = 40
 local DEFAULT_AUDIO_GAIN = 0.475
 
 local function arr(t)
@@ -197,6 +199,7 @@ local cfg = {
   seek_step_sec = 30,
   volume_pct = 100,
   preferred_reader = "",
+  speaker_bookmarks = false,
 }
 
 local state = {
@@ -215,15 +218,23 @@ local state = {
   last_progress_save_ms = 0,
   sleep_until_ms = 0,
   sleep_end_of_chapter = false,
+  active_speaker_id = "",
   -- Persistent data (jarvis.store)
   books = {}, -- map[book_id] = saved record
   last_book_id = "",
   history = {},
+  speaker_bookmarks = {}, -- map[speaker_id] = { name, last_book_id, updated_at, positions = { [book_id] = { chapter, pos, pct, updated_at } } }
   -- RAM caches
   book_cache = {}, -- map[book_id] = { data = ..., fetched_at = ms }
   catalog_cache = {}, -- map[path] = { items = ..., fetched_at = ms }
   last_search = {},
 }
+
+local function close_dialog_after_reply()
+  if jarvis.dialog and type(jarvis.dialog.close) == "function" then
+    pcall(jarvis.dialog.close)
+  end
+end
 
 local function apply_audio_gain()
   if not jarvis.audio then return end
@@ -270,20 +281,32 @@ local function book_author_line(author, reader, pct)
   return table.concat(parts, " · ")
 end
 
+local function compute_book_total_pos(book_data, chapter_idx, pos_sec)
+  if not book_data or type(book_data.chapters) ~= "table" or #book_data.chapters == 0 then
+    return nil, nil
+  end
+  local total = tonumber(book_data.total_duration) or 0
+  if total <= 0 then
+    return nil, nil
+  end
+  local idx = clamp(math.floor(tonumber(chapter_idx) or 1), 1, #book_data.chapters)
+  local elapsed = 0
+  for i = 1, idx - 1 do
+    elapsed = elapsed + (tonumber(book_data.chapters[i].duration) or 0)
+  end
+  elapsed = elapsed + math.max(0, tonumber(pos_sec) or 0)
+  return clamp(elapsed, 0, total), total
+end
+
 local function compute_book_progress_pct(book_data, chapter_idx, pos_sec)
   if not book_data or type(book_data.chapters) ~= "table" or #book_data.chapters == 0 then
     return 0
   end
-  local total = tonumber(book_data.total_duration) or 0
-  if total <= 0 then
+  local elapsed, total = compute_book_total_pos(book_data, chapter_idx, pos_sec)
+  if not total or total <= 0 then
     if chapter_idx <= 0 then return 0 end
     return clamp(math.floor((chapter_idx - 1) * 100 / #book_data.chapters), 0, 100)
   end
-  local elapsed = 0
-  for i = 1, math.min(chapter_idx - 1, #book_data.chapters) do
-    elapsed = elapsed + (tonumber(book_data.chapters[i].duration) or 0)
-  end
-  elapsed = elapsed + math.max(0, tonumber(pos_sec) or 0)
   return clamp(math.floor(elapsed * 100 / total + 0.5), 0, 100)
 end
 
@@ -361,9 +384,93 @@ local function prune_saved_books()
   state.books = kept
 end
 
+local function prune_speaker_bookmarks()
+  local speakers = {}
+  for sid, slot in pairs(state.speaker_bookmarks) do
+    if type(slot) == "table" then
+      local pos_list = {}
+      if type(slot.positions) == "table" then
+        for bid, bm in pairs(slot.positions) do
+          if type(bm) == "table" then
+            pos_list[#pos_list + 1] = { bid = bid, bm = bm }
+          end
+        end
+      end
+      if #pos_list > MAX_SPEAKER_BOOKS then
+        table.sort(pos_list, function(a, b)
+          if a.bid == slot.last_book_id then return true end
+          if b.bid == slot.last_book_id then return false end
+          return (tonumber(a.bm.updated_at) or 0) > (tonumber(b.bm.updated_at) or 0)
+        end)
+        local kept_pos = {}
+        for i = 1, MAX_SPEAKER_BOOKS do
+          kept_pos[pos_list[i].bid] = pos_list[i].bm
+        end
+        slot.positions = kept_pos
+      end
+      speakers[#speakers + 1] = { sid = sid, slot = slot }
+    end
+  end
+  if #speakers > MAX_SPEAKERS then
+    table.sort(speakers, function(a, b)
+      if a.sid == state.active_speaker_id then return true end
+      if b.sid == state.active_speaker_id then return false end
+      return (tonumber(a.slot.updated_at) or 0) > (tonumber(b.slot.updated_at) or 0)
+    end)
+    local kept = {}
+    for i = 1, MAX_SPEAKERS do
+      kept[speakers[i].sid] = speakers[i].slot
+    end
+    state.speaker_bookmarks = kept
+  end
+end
+
+local function extract_speaker(ctx)
+  if not cfg.speaker_bookmarks then return nil, nil end
+  if type(ctx) ~= "table" or type(ctx.speaker) ~= "table" then return nil, nil end
+  local sid = trim(ctx.speaker.id)
+  if sid == "" then return nil, nil end
+  return sid, trim(ctx.speaker.name)
+end
+
+local function get_speaker_bookmark(sid, book_id)
+  if not cfg.speaker_bookmarks or trim(sid) == "" or trim(book_id) == "" then
+    return nil
+  end
+  local slot = state.speaker_bookmarks[sid]
+  if type(slot) ~= "table" or type(slot.positions) ~= "table" then
+    return nil
+  end
+  return slot.positions[book_id]
+end
+
+local function save_speaker_progress(sid, sname, book_id, chapter, pos, pct)
+  sid = trim(sid)
+  book_id = trim(book_id)
+  if not cfg.speaker_bookmarks or sid == "" or book_id == "" then return end
+  local now = jarvis.now()
+  local slot = state.speaker_bookmarks[sid]
+  if type(slot) ~= "table" then
+    slot = { name = "", last_book_id = "", updated_at = now, positions = {} }
+    state.speaker_bookmarks[sid] = slot
+  end
+  if trim(sname) ~= "" then slot.name = trim(sname) end
+  if type(slot.positions) ~= "table" then slot.positions = {} end
+  local prev = slot.positions[book_id]
+  slot.last_book_id = book_id
+  slot.updated_at = now
+  slot.positions[book_id] = {
+    chapter = math.max(1, math.floor(tonumber(chapter) or 1)),
+    pos = math.floor(math.max(0, tonumber(pos) or 0) * 10) / 10,
+    pct = pct ~= nil and clamp(math.floor(tonumber(pct) or 0), 0, 100) or (prev and prev.pct or 0),
+    updated_at = now,
+  }
+end
+
 local function save_storage()
   if not jarvis.store then return end
   prune_saved_books()
+  prune_speaker_bookmarks()
   local list = {}
   for id, rec in pairs(state.books) do
     list[#list + 1] = {
@@ -383,15 +490,41 @@ local function save_storage()
       updated_at = tonumber(rec.updated_at) or 0,
     }
   end
+  local sp_out = {}
+  for sid, slot in pairs(state.speaker_bookmarks) do
+    if type(slot) == "table" then
+      local pos_out = {}
+      if type(slot.positions) == "table" then
+        for bid, bm in pairs(slot.positions) do
+          if type(bm) == "table" then
+            pos_out[bid] = {
+              chapter = math.max(1, math.floor(tonumber(bm.chapter) or 1)),
+              pos = math.floor(math.max(0, tonumber(bm.pos) or 0) * 10) / 10,
+              pct = clamp(math.floor(tonumber(bm.pct) or 0), 0, 100),
+              updated_at = tonumber(bm.updated_at) or 0,
+            }
+          end
+        end
+      end
+      sp_out[sid] = {
+        name = trim(slot.name),
+        last_book_id = trim(slot.last_book_id),
+        updated_at = tonumber(slot.updated_at) or 0,
+        positions = pos_out,
+      }
+    end
+  end
   pcall(jarvis.store.set, "books", arr(list))
   pcall(jarvis.store.set, "last_book_id", state.last_book_id or "")
   pcall(jarvis.store.set, "history", arr(state.history))
+  pcall(jarvis.store.set, "speaker_bookmarks", sp_out)
 end
 
 local function load_storage()
   state.books = {}
   state.last_book_id = ""
   state.history = {}
+  state.speaker_bookmarks = {}
   if not jarvis.store then return end
   local ok_b, saved = pcall(jarvis.store.get, "books")
   if ok_b and type(saved) == "table" then
@@ -442,6 +575,34 @@ local function load_storage()
       end
     end
     state.history = out
+  end
+  local ok_sp, sp_saved = pcall(jarvis.store.get, "speaker_bookmarks")
+  if ok_sp and type(sp_saved) == "table" then
+    for sid, slot in pairs(sp_saved) do
+      local clean_sid = trim(sid)
+      if clean_sid ~= "" and type(slot) == "table" then
+        local positions = {}
+        if type(slot.positions) == "table" then
+          for bid, bm in pairs(slot.positions) do
+            local clean_bid = trim(bid)
+            if clean_bid ~= "" and type(bm) == "table" then
+              positions[clean_bid] = {
+                chapter = math.max(1, math.floor(tonumber(bm.chapter) or 1)),
+                pos = math.max(0, tonumber(bm.pos) or 0),
+                pct = clamp(math.floor(tonumber(bm.pct) or 0), 0, 100),
+                updated_at = tonumber(bm.updated_at) or 0,
+              }
+            end
+          end
+        end
+        state.speaker_bookmarks[clean_sid] = {
+          name = trim(slot.name),
+          last_book_id = trim(slot.last_book_id),
+          updated_at = tonumber(slot.updated_at) or 0,
+          positions = positions,
+        }
+      end
+    end
   end
 end
 
@@ -521,18 +682,31 @@ local function persist_current_progress(rewind_on_pause)
     pos = math.max(0, pos - cfg.pause_rewind_sec)
     state.pos = pos
   end
-  if book_data then
-    upsert_book_record(book_data, {
-      chapter = state.chapter_idx,
-      pos = pos,
-    })
-  elseif state.books[state.book_id] then
-    local rec = state.books[state.book_id]
-    rec.chapter = math.max(1, state.chapter_idx)
-    rec.pos = pos
-    rec.updated_at = jarvis.now()
+  local pct = book_data and compute_book_progress_pct(book_data, state.chapter_idx, pos) or nil
+  if cfg.speaker_bookmarks and state.active_speaker_id ~= "" then
+    if book_data then
+      -- Сохраняем метаданные книги на общую полку, не перетирая чужую позицию.
+      upsert_book_record(book_data, {})
+    end
+    save_speaker_progress(state.active_speaker_id, nil, state.book_id, state.chapter_idx, pos, pct)
+    if state.last_book_id == "" then
+      state.last_book_id = state.book_id
+    end
+  else
+    if book_data then
+      upsert_book_record(book_data, {
+        chapter = state.chapter_idx,
+        pos = pos,
+        pct = pct,
+      })
+    elseif state.books[state.book_id] then
+      local rec = state.books[state.book_id]
+      rec.chapter = math.max(1, state.chapter_idx)
+      rec.pos = pos
+      rec.updated_at = jarvis.now()
+    end
+    state.last_book_id = state.book_id
   end
-  state.last_book_id = state.book_id
   state.last_progress_save_ms = jarvis.now()
   save_storage()
 end
@@ -540,6 +714,12 @@ end
 -- HTTP & Parsing (knigavuhe.org) ----------------------------------------------
 
 local function http_get(url, timeout_ms)
+  if type(jarvis.online) == "function" then
+    local ok_net, is_online = pcall(jarvis.online)
+    if ok_net and is_online == false then
+      error("Нет подключения к интернету")
+    end
+  end
   -- Не передаём мобильный User-Agent и лишние headers, чтобы сайт не редиректил
   -- на m.knigavuhe.org (кросс-доменный редирект с headers запрещён песочницей).
   local ok_req, resp = pcall(jarvis.fetch, url, {
@@ -972,7 +1152,7 @@ local function remote_state()
   else
     status_text = "Читает «" .. state.track.Album .. "» (" .. state.track.Title .. ")"
   end
-  return {
+  local res = {
     playing = is_playing(),
     active = active,
     paused = state.phase == "paused",
@@ -983,6 +1163,31 @@ local function remote_state()
     pos = active and (math.floor((state.pos or 0) * 10 + 0.5) / 10) or 0,
     status = status_text,
   }
+  if active then
+    local dur = (state.dur and state.dur > 0) and state.dur or (state.track.Duration or 0)
+    if dur > 0 then
+      res.dur = math.floor(dur * 10 + 0.5) / 10
+    end
+    local cached = state.book_id ~= "" and state.book_cache[state.book_id] or nil
+    local bd = cached and cached.data or nil
+    local rec = state.book_id ~= "" and state.books[state.book_id] or nil
+    local total_pos, total_dur = compute_book_total_pos(bd, state.chapter_idx, state.pos)
+    if total_pos ~= nil and total_dur ~= nil then
+      res.total_pos = math.floor(total_pos * 10 + 0.5) / 10
+      res.total_dur = math.floor(total_dur * 10 + 0.5) / 10
+    elseif rec and (tonumber(rec.total_duration) or 0) > 0 then
+      res.total_dur = math.floor(tonumber(rec.total_duration) * 10 + 0.5) / 10
+    end
+    local ch_total = (bd and type(bd.chapters) == "table" and #bd.chapters)
+      or (rec and tonumber(rec.chapter_count) or 0)
+    if state.chapter_idx > 0 then
+      res.chapter = state.chapter_idx
+    end
+    if ch_total > 0 then
+      res.chapters = ch_total
+    end
+  end
+  return res
 end
 
 local function build_snapshot()
@@ -1070,6 +1275,9 @@ local function halt(pause)
     state.phase = "paused"
   else
     state.phase = "idle"
+    state.book_id = ""
+    state.chapter_idx = 0
+    state.active_speaker_id = ""
     state.track = empty_track()
     state.pos = 0
     state.dur = 0
@@ -1080,7 +1288,7 @@ local function halt(pause)
   update_status_badge()
 end
 
-local function start_chapter(book_data, chapter_idx, start_sec)
+local function start_chapter(book_data, chapter_idx, start_sec, speaker_id, speaker_name)
   local chapters = book_data.chapters
   if type(chapters) ~= "table" or #chapters == 0 then
     error("У книги нет доступных глав")
@@ -1096,6 +1304,12 @@ local function start_chapter(book_data, chapter_idx, start_sec)
   local pct = compute_book_progress_pct(book_data, idx, sec)
   local tr = build_chapter_track(book_data, ch, pct)
 
+  if speaker_id ~= nil then
+    state.active_speaker_id = cfg.speaker_bookmarks and trim(speaker_id) or ""
+  elseif not cfg.speaker_bookmarks then
+    state.active_speaker_id = ""
+  end
+
   state.book_id = book_data.id
   state.chapter_idx = idx
   state.pos = sec
@@ -1103,13 +1317,21 @@ local function start_chapter(book_data, chapter_idx, start_sec)
   state.track = tr
   state.phase = "buffering"
   state.error = ""
-  state.last_book_id = book_data.id
 
-  upsert_book_record(book_data, {
-    chapter = idx,
-    pos = sec,
-    pct = pct,
-  })
+  if cfg.speaker_bookmarks and state.active_speaker_id ~= "" then
+    upsert_book_record(book_data, {})
+    save_speaker_progress(state.active_speaker_id, speaker_name, book_data.id, idx, sec, pct)
+    if state.last_book_id == "" then
+      state.last_book_id = book_data.id
+    end
+  else
+    state.last_book_id = book_data.id
+    upsert_book_record(book_data, {
+      chapter = idx,
+      pos = sec,
+      pct = pct,
+    })
+  end
   record_history(tr)
   save_storage()
 
@@ -1127,7 +1349,7 @@ local function start_chapter(book_data, chapter_idx, start_sec)
   return tr
 end
 
-local function open_and_play_book(book_id_or_path, chapter_idx, start_sec, restart)
+local function open_and_play_book(book_id_or_path, chapter_idx, start_sec, restart, speaker_id, speaker_name, fallback_shared_pos)
   local id
   local raw = trim(book_id_or_path)
   if raw:sub(1, 5) == "path:" then
@@ -1136,7 +1358,12 @@ local function open_and_play_book(book_id_or_path, chapter_idx, start_sec, resta
     id = resolve_book_id(raw)
   end
   local book_data = fetch_book_data(id, false)
+  if is_active() and state.book_id ~= "" and state.book_id ~= book_data.id then
+    persist_current_progress(false)
+  end
+  local sid = (cfg.speaker_bookmarks and speaker_id ~= nil) and trim(speaker_id) or ""
   local saved = state.books[book_data.id]
+  local sp_bm = sid ~= "" and get_speaker_bookmark(sid, book_data.id) or nil
   local target_ch = chapter_idx
   local target_sec = start_sec
 
@@ -1144,7 +1371,18 @@ local function open_and_play_book(book_id_or_path, chapter_idx, start_sec, resta
     target_ch = 1
     target_sec = 0
   elseif target_ch == nil then
-    if saved and (tonumber(saved.chapter) or 0) >= 1 then
+    if sid ~= "" then
+      if sp_bm and (tonumber(sp_bm.chapter) or 0) >= 1 then
+        target_ch = sp_bm.chapter
+        target_sec = math.max(0, (tonumber(sp_bm.pos) or 0) - cfg.pause_rewind_sec)
+      elseif fallback_shared_pos and saved and (tonumber(saved.chapter) or 0) >= 1 then
+        target_ch = saved.chapter
+        target_sec = math.max(0, (tonumber(saved.pos) or 0) - cfg.pause_rewind_sec)
+      else
+        target_ch = 1
+        target_sec = 0
+      end
+    elseif saved and (tonumber(saved.chapter) or 0) >= 1 then
       target_ch = saved.chapter
       target_sec = math.max(0, (tonumber(saved.pos) or 0) - cfg.pause_rewind_sec)
     else
@@ -1157,7 +1395,8 @@ local function open_and_play_book(book_id_or_path, chapter_idx, start_sec, resta
 
   state.consecutive_errors = 0
   state.retried_refresh = false
-  return start_chapter(book_data, target_ch, target_sec), book_data
+  local eff_sid = speaker_id ~= nil and sid or ""
+  return start_chapter(book_data, target_ch, target_sec, eff_sid, speaker_name), book_data
 end
 
 local function advance_chapter(delta, manual)
@@ -1178,7 +1417,11 @@ local function advance_chapter(delta, manual)
     if state.repeat_mode == "all" then
       target = 1
     else
-      upsert_book_record(book_data, { chapter = total, pos = 0, pct = 100 })
+      if cfg.speaker_bookmarks and state.active_speaker_id ~= "" then
+        save_speaker_progress(state.active_speaker_id, nil, book_data.id, total, 0, 100)
+      else
+        upsert_book_record(book_data, { chapter = total, pos = 0, pct = 100 })
+      end
       save_storage()
       halt(false)
       return nil
@@ -1304,26 +1547,40 @@ local function sorted_saved_books(only_liked)
   return list
 end
 
-local function search_and_play(query, reader_filter)
+local function last_book_id_for_speaker(sid)
+  if cfg.speaker_bookmarks and trim(sid) ~= "" then
+    local slot = state.speaker_bookmarks[sid]
+    if type(slot) == "table" and trim(slot.last_book_id) ~= "" then
+      return trim(slot.last_book_id), true
+    end
+  end
+  if state.last_book_id ~= "" then
+    return state.last_book_id, false
+  end
+  local saved = sorted_saved_books(false)
+  if saved[1] then
+    return saved[1].id, false
+  end
+  return "", false
+end
+
+local function search_and_play(query, reader_filter, speaker_id, speaker_name)
   local q = trim(query)
   if q == "" then
-    if state.last_book_id ~= "" then
-      return open_and_play_book(state.last_book_id, nil, nil, false)
-    end
-    local saved = sorted_saved_books(false)
-    if saved[1] then
-      return open_and_play_book(saved[1].id, nil, nil, false)
+    local last_id, is_personal = last_book_id_for_speaker(speaker_id)
+    if last_id ~= "" then
+      return open_and_play_book(last_id, nil, nil, false, speaker_id, speaker_name, not is_personal)
     end
     local pop = api_catalog("/popular/", false)
     if pop[1] then
-      return open_and_play_book(pop[1].id ~= "" and pop[1].id or ("path:" .. pop[1].path), nil, nil, false)
+      return open_and_play_book(pop[1].id ~= "" and pop[1].id or ("path:" .. pop[1].path), nil, nil, false, speaker_id, speaker_name, false)
     end
     error("Не удалось найти книгу для запуска")
   end
 
   local direct_id = extract_book_id_from_url(q)
   if direct_id or q:find("knigavuhe.org/", 1, true) then
-    return open_and_play_book(q, nil, nil, false)
+    return open_and_play_book(q, nil, nil, false, speaker_id, speaker_name, false)
   end
 
   -- Сначала проверяем книги, которые уже есть на полке (мгновенно и без лишней сети)
@@ -1333,7 +1590,7 @@ local function search_and_play(query, reader_filter)
     local na = norm(rec.author)
     if nt == nq or (nq ~= "" and #nq >= 4 and (nt:find(nq, 1, true) or (na ~= "" and (na .. " " .. nt):find(nq, 1, true)))) then
       if not reader_filter or norm(rec.reader):find(norm(reader_filter), 1, true) then
-        return open_and_play_book(rec.id, nil, nil, false)
+        return open_and_play_book(rec.id, nil, nil, false, speaker_id, speaker_name, false)
       end
     end
   end
@@ -1344,7 +1601,7 @@ local function search_and_play(query, reader_filter)
   end
   local first = cards[1]
   local target = first.id ~= "" and first.id or ("path:" .. first.path)
-  return open_and_play_book(target, nil, nil, false)
+  return open_and_play_book(target, nil, nil, false, speaker_id, speaker_name, false)
 end
 
 -- Voice command & number parsing ----------------------------------------------
@@ -1389,12 +1646,16 @@ local function parse_duration_seconds(text)
   return val
 end
 
-local function status_speech()
+local function status_speech(sid)
   if not is_active() or state.book_id == "" then
-    if state.last_book_id ~= "" and state.books[state.last_book_id] then
-      local b = state.books[state.last_book_id]
+    local last_id, is_personal = last_book_id_for_speaker(sid)
+    if last_id ~= "" and state.books[last_id] then
+      local b = state.books[last_id]
+      local bm = is_personal and get_speaker_bookmark(sid, last_id) or nil
+      local ch = bm and bm.chapter or b.chapter
+      local pct = bm and bm.pct or saved_book_pct(b)
       return "Сейчас книга не играет. Последняя книга: " .. b.title
-        .. ", глава " .. tostring(b.chapter) .. ", прослушано " .. tostring(saved_book_pct(b)) .. " процентов."
+        .. ", глава " .. tostring(ch) .. ", прослушано " .. tostring(pct) .. " процентов."
     end
     return "Сейчас аудиокнига не играет."
   end
@@ -1562,6 +1823,10 @@ local function apply_settings(s)
   cfg.seek_step_sec = clamp(math.floor(tonumber(s.seek_step_sec) or 30), 5, 120)
   cfg.volume_pct = clamp(math.floor(tonumber(s.volume) or 100), 10, 100)
   cfg.preferred_reader = trim(s.preferred_reader)
+  cfg.speaker_bookmarks = s.speaker_bookmarks == true
+  if not cfg.speaker_bookmarks then
+    state.active_speaker_id = ""
+  end
   apply_audio_gain()
   update_status_badge()
 end
@@ -1681,40 +1946,43 @@ function music(req)
     end
     return ok_reply({ items = arr(tracks), tracks = arr(tracks), title = book_data.title })
   elseif op == "play" then
+    local sid, sname = extract_speaker(args)
     local q = trim(args.query)
     if args.id and trim(args.id) ~= "" then
       local bid, cidx = parse_book_track_id(args.id)
       local target = bid or trim(args.id)
-      local tr = open_and_play_book(target, cidx, nil, false)
+      local tr = open_and_play_book(target, cidx, nil, false, sid, sname, false)
       return ok_reply(tr)
     end
-    local tr = search_and_play(q, nil)
+    local tr = search_and_play(q, nil, sid, sname)
     return ok_reply(tr)
   elseif op == "play_id" or op == "play_track" then
+    local sid, sname = extract_speaker(args)
     local raw_id = trim(args.id or args.track_id)
     if raw_id == "" then error("Не указан ID книги или главы") end
     if raw_id == "liked" then
       local liked = sorted_saved_books(true)
       if not liked[1] then error("В избранном пока нет книг") end
       local idx = clamp(math.floor(tonumber(args.index) or 0) + 1, 1, #liked)
-      local tr = open_and_play_book(liked[idx].id, nil, nil, false)
+      local tr = open_and_play_book(liked[idx].id, nil, nil, false, sid, sname, false)
       return ok_reply(tr)
     end
     local bid, cidx = parse_book_track_id(raw_id)
     local target = bid or raw_id
-    local tr = open_and_play_book(target, cidx, nil, false)
+    local tr = open_and_play_book(target, cidx, nil, false, sid, sname, false)
     return ok_reply(tr)
   elseif op == "play_playlist" or op == "play_album" then
+    local sid, sname = extract_speaker(args)
     local raw_id = trim(args.id)
     if raw_id == "" then
-      local tr = search_and_play(trim(args.query), nil)
+      local tr = search_and_play(trim(args.query), nil, sid, sname)
       return ok_reply(tr)
     end
     if raw_id == "liked" then
       local liked = sorted_saved_books(true)
       if not liked[1] then error("В избранном пока нет книг") end
       local idx = clamp(math.floor(tonumber(args.index) or 0) + 1, 1, #liked)
-      local tr = open_and_play_book(liked[idx].id, nil, nil, false)
+      local tr = open_and_play_book(liked[idx].id, nil, nil, false, sid, sname, false)
       return ok_reply(tr)
     elseif raw_id == "popular" or raw_id == "new" then
       local path = raw_id == "popular" and "/popular/" or "/new/"
@@ -1722,20 +1990,21 @@ function music(req)
       if #cards == 0 then error("Список книг пуст") end
       local idx = clamp(math.floor(tonumber(args.index) or 0) + 1, 1, #cards)
       local c = cards[idx]
-      local tr = open_and_play_book(c.id ~= "" and c.id or ("path:" .. c.path), nil, nil, false)
+      local tr = open_and_play_book(c.id ~= "" and c.id or ("path:" .. c.path), nil, nil, false, sid, sname, false)
       return ok_reply(tr)
     end
     local ch_idx = nil
     if args.index ~= nil then
       ch_idx = math.floor(tonumber(args.index) or 0) + 1
     end
-    local tr = open_and_play_book(raw_id, ch_idx, nil, false)
+    local tr = open_and_play_book(raw_id, ch_idx, nil, false, sid, sname, false)
     return ok_reply(tr)
   elseif op == "play_liked" then
+    local sid, sname = extract_speaker(args)
     local liked = sorted_saved_books(true)
     if not liked[1] then error("В избранном пока нет книг") end
     local idx = clamp(math.floor(tonumber(args.index) or 0) + 1, 1, #liked)
-    local tr = open_and_play_book(liked[idx].id, nil, nil, false)
+    local tr = open_and_play_book(liked[idx].id, nil, nil, false, sid, sname, false)
     return ok_reply(tr)
   elseif op == "pause" then
     if is_playing() then
@@ -1749,12 +2018,12 @@ function music(req)
       return ok_reply(tr)
     end
     if state.last_book_id ~= "" then
-      local tr = open_and_play_book(state.last_book_id, nil, nil, false)
+      local tr = open_and_play_book(state.last_book_id, nil, nil, false, "", nil, false)
       return ok_reply(tr)
     end
     local saved = sorted_saved_books(false)
     if saved[1] then
-      local tr = open_and_play_book(saved[1].id, nil, nil, false)
+      local tr = open_and_play_book(saved[1].id, nil, nil, false, "", nil, false)
       return ok_reply(tr)
     end
     error("Нет книги для продолжения")
@@ -1838,15 +2107,37 @@ end
 
 -- Fast voice commands ---------------------------------------------------------
 
-function command(text)
+local function prepare_buffering_for_command(target_id)
+  state.phase = "buffering"
+  state.error = ""
+  local bid = trim(target_id)
+  if bid ~= "" and state.book_id == "" then
+    state.book_id = bid
+    local rec = state.books[bid]
+    if rec and state.track.ID == "" then
+      state.track = {
+        ID = "book:" .. bid .. ":" .. tostring(rec.chapter or 1),
+        Title = rec.title ~= "" and rec.title or ("Книга #" .. bid),
+        Author = book_author_line(rec.author, rec.reader, saved_book_pct(rec)),
+        Album = rec.title,
+        Art = rec.cover,
+        Url = abs_site_url(rec.path ~= "" and rec.path or ("/book/" .. bid .. "/")),
+        Duration = 0,
+      }
+    end
+  end
+end
+
+function command(text, ctx)
   local act = parse_voice_command(text)
   if not act then return nil end
+  local sid, sname = extract_speaker(ctx)
 
   if act.kind == "stop" then
     halt(false)
     return "Остановил аудиокнигу."
   elseif act.kind == "status" then
-    return status_speech()
+    return status_speech(sid)
   elseif act.kind == "sleep_cancel" then
     state.sleep_until_ms = 0
     state.sleep_end_of_chapter = false
@@ -1871,93 +2162,116 @@ function command(text)
     end
     return act.liked and "Добавил книгу в избранное." or "Убрал книгу из избранного."
   elseif act.kind == "continue" then
-    if state.last_book_id == "" and book_count_all() == 0 then
+    local target, is_personal = last_book_id_for_speaker(sid)
+    if target == "" then
       return "На полке пока нет книг. Скажите, какую книгу найти и включить."
     end
-    local target = state.last_book_id
-    if target == "" then
-      local saved = sorted_saved_books(false)
-      target = saved[1] and saved[1].id or ""
-    end
     local title = state.books[target] and state.books[target].title or "последнюю книгу"
-    state.phase = "buffering"
+    prepare_buffering_for_command(target)
     jarvis.timers.after(10, function()
-      local ok, err = pcall(open_and_play_book, target, nil, nil, false)
+      local ok, err = pcall(open_and_play_book, target, nil, nil, false, sid, sname, not is_personal)
       if not ok then
         jarvis.log("Книга в ухе (continue): " .. tostring(err))
         halt(false)
         state.error = tostring(err)
       end
     end)
+    close_dialog_after_reply()
     return "Продолжаю книгу «" .. title .. "»."
   elseif act.kind == "restart_book" then
-    local target = state.book_id ~= "" and state.book_id or state.last_book_id
+    local target = state.book_id ~= "" and state.book_id or (last_book_id_for_speaker(sid))
     if target == "" then return "Нет выбранной книги." end
+    prepare_buffering_for_command(target)
     jarvis.timers.after(10, function()
-      local ok, err = pcall(open_and_play_book, target, 1, 0, true)
+      local ok, err = pcall(open_and_play_book, target, 1, 0, true, sid, sname, false)
       if not ok then
         jarvis.log("Книга в ухе (restart): " .. tostring(err))
         halt(false)
         state.error = tostring(err)
       end
     end)
+    close_dialog_after_reply()
     return "Включаю книгу сначала."
   elseif act.kind == "restart_chapter" then
     if state.book_id == "" then return "Сейчас книга не играет." end
+    prepare_buffering_for_command(state.book_id)
     jarvis.timers.after(10, function()
       local ok, err = pcall(function()
         local bd = fetch_book_data(state.book_id, false)
-        start_chapter(bd, state.chapter_idx, 0)
+        start_chapter(bd, state.chapter_idx, 0, sid, sname)
       end)
       if not ok then jarvis.log("Книга в ухе (restart_chapter): " .. tostring(err)) end
     end)
+    close_dialog_after_reply()
     return "Начинаю главу сначала."
   elseif act.kind == "next_chapter" then
-    if state.book_id == "" and state.last_book_id == "" then return "Сейчас книга не играет." end
+    local target = state.book_id ~= "" and state.book_id or (last_book_id_for_speaker(sid))
+    if target == "" then return "Сейчас книга не играет." end
+    local was_idle = state.book_id == ""
+    prepare_buffering_for_command(target)
     jarvis.timers.after(10, function()
-      local ok, err = pcall(advance_chapter, 1, true)
+      local ok, err
+      if was_idle then
+        ok, err = pcall(open_and_play_book, target, nil, nil, false, sid, sname, true)
+      else
+        ok, err = pcall(advance_chapter, 1, true)
+      end
       if not ok then jarvis.log("Книга в ухе (next): " .. tostring(err)) end
     end)
+    close_dialog_after_reply()
     return "Следующая глава."
   elseif act.kind == "prev_chapter" then
-    if state.book_id == "" and state.last_book_id == "" then return "Сейчас книга не играет." end
+    local target = state.book_id ~= "" and state.book_id or (last_book_id_for_speaker(sid))
+    if target == "" then return "Сейчас книга не играет." end
+    local was_idle = state.book_id == ""
+    prepare_buffering_for_command(target)
     jarvis.timers.after(10, function()
-      local ok, err = pcall(advance_chapter, -1, true)
+      local ok, err
+      if was_idle then
+        ok, err = pcall(open_and_play_book, target, nil, nil, false, sid, sname, true)
+      else
+        ok, err = pcall(advance_chapter, -1, true)
+      end
       if not ok then jarvis.log("Книга в ухе (prev): " .. tostring(err)) end
     end)
+    close_dialog_after_reply()
     return "Предыдущая глава."
   elseif act.kind == "goto_chapter" then
-    local target = state.book_id ~= "" and state.book_id or state.last_book_id
+    local target = state.book_id ~= "" and state.book_id or (last_book_id_for_speaker(sid))
     if target == "" then return "Сначала выберите книгу." end
     local ch = act.chapter
+    prepare_buffering_for_command(target)
     jarvis.timers.after(10, function()
-      local ok, err = pcall(open_and_play_book, target, ch, 0, false)
+      local ok, err = pcall(open_and_play_book, target, ch, 0, false, sid, sname, false)
       if not ok then jarvis.log("Книга в ухе (goto_chapter): " .. tostring(err)) end
     end)
+    close_dialog_after_reply()
     return "Включаю главу " .. tostring(ch) .. "."
   elseif act.kind == "seek" then
     if not is_active() then return "Сейчас книга не играет." end
     local delta = act.delta
+    prepare_buffering_for_command(state.book_id)
     jarvis.timers.after(10, function()
       local ok, err = pcall(seek_relative, delta)
       if not ok then jarvis.log("Книга в ухе (seek): " .. tostring(err)) end
     end)
+    close_dialog_after_reply()
     if delta < 0 then
       return "Отматываю назад на " .. format_duration(-delta) .. "."
     end
     return "Перематываю вперёд на " .. format_duration(delta) .. "."
   elseif act.kind == "play_query" then
     local q = act.query
-    state.phase = "buffering"
-    state.error = ""
+    prepare_buffering_for_command("")
     jarvis.timers.after(10, function()
-      local ok, err = pcall(search_and_play, q, nil)
+      local ok, err = pcall(search_and_play, q, nil, sid, sname)
       if not ok then
         jarvis.log("Книга в ухе (play_query): " .. tostring(err))
         halt(false)
         state.error = tostring(err)
       end
     end)
+    close_dialog_after_reply()
     return "Ищу и включаю книгу «" .. q .. "»."
   end
 
@@ -2069,8 +2383,9 @@ local tools = {
       },
       required = {},
     },
-    handler = function(args)
+    handler = function(args, ctx)
       args = type(args) == "table" and args or {}
+      local sid, sname = extract_speaker(ctx)
       local target = trim(args.book_id)
       local s_idx = tonumber(args.search_index)
       if target == "" and s_idx and state.last_search[s_idx] then
@@ -2081,25 +2396,22 @@ local tools = {
       local restart = args.restart == true
       local ok, tr, bd
       if target ~= "" then
-        ok, tr, bd = pcall(open_and_play_book, target, ch, nil, restart)
+        ok, tr, bd = pcall(open_and_play_book, target, ch, nil, restart, sid, sname, false)
       else
         local q = trim(args.query)
         if q ~= "" then
-          ok, tr, bd = pcall(search_and_play, q, nil)
+          ok, tr, bd = pcall(search_and_play, q, nil, sid, sname)
           if ok and (ch or restart) and bd then
-            ok, tr = pcall(start_chapter, bd, restart and 1 or ch, 0)
+            ok, tr = pcall(start_chapter, bd, restart and 1 or ch, 0, sid, sname)
           end
         else
-          local last = state.last_book_id
-          if last == "" then
-            local saved = sorted_saved_books(false)
-            last = saved[1] and saved[1].id or ""
-          end
+          local last, is_personal = last_book_id_for_speaker(sid)
           if last == "" then return "Укажите название или ID книги." end
-          ok, tr, bd = pcall(open_and_play_book, last, ch, nil, restart)
+          ok, tr, bd = pcall(open_and_play_book, last, ch, nil, restart, sid, sname, not is_personal)
         end
       end
       if not ok then return tostring(tr) end
+      close_dialog_after_reply()
       local title = bd and bd.title or tr.Album
       return "Включаю книгу «" .. title .. "», " .. tr.Title .. "."
     end,
@@ -2190,6 +2502,7 @@ local tools = {
       elseif act == "resume" then
         local ok, r = pcall(music, { op = "resume" })
         if not ok then return tostring(r) end
+        close_dialog_after_reply()
         return "Продолжаю аудиокнигу."
       elseif act == "stop" then
         halt(false)
@@ -2197,10 +2510,12 @@ local tools = {
       elseif act == "next_chapter" then
         local ok, tr = pcall(advance_chapter, 1, true)
         if not ok then return tostring(tr) end
+        if tr then close_dialog_after_reply() end
         return tr and ("Включил: " .. tr.Title .. ".") or "Книга дослушана."
       elseif act == "prev_chapter" then
         local ok, tr = pcall(advance_chapter, -1, true)
         if not ok then return tostring(tr) end
+        if tr then close_dialog_after_reply() end
         return tr and ("Включил: " .. tr.Title .. ".") or "Это первая глава."
       elseif act == "goto_chapter" then
         local target = state.book_id ~= "" and state.book_id or state.last_book_id
@@ -2208,12 +2523,14 @@ local tools = {
         if not val or val < 1 then return "Укажите номер главы начиная с 1." end
         local ok, tr = pcall(open_and_play_book, target, val, 0, false)
         if not ok then return tostring(tr) end
+        close_dialog_after_reply()
         return "Включил: " .. tr.Title .. "."
       elseif act == "seek_forward" or act == "seek_backward" then
         local step = (val and val > 0) and val or cfg.seek_step_sec
         local delta = act == "seek_backward" and -step or step
         local ok, tr = pcall(seek_relative, delta)
         if not ok then return tostring(tr) end
+        close_dialog_after_reply()
         return (delta < 0 and "Отмотал назад на " or "Перемотал вперёд на ") .. format_duration(math.abs(delta)) .. "."
       elseif act == "sleep_minutes" then
         if not is_active() then return "Сейчас книга не играет." end

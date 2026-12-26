@@ -5,6 +5,20 @@ local f = assert(io.open("main.lua", "r"))
 local code = f:read("*a")
 f:close()
 
+-- Validate icon.svg safety & size (< 16 KB, inert SVG)
+local icon_f = assert(io.open("icon.svg", "r"))
+local icon_svg = icon_f:read("*a")
+icon_f:close()
+assert(#icon_svg > 0 and #icon_svg <= 16384, "icon.svg must be <= 16 KB")
+assert(icon_svg:match("^%s*<svg") and icon_svg:find('viewBox="0 0 24 24"', 1, true), "icon.svg must be a 24x24 svg")
+for _, bad in ipairs({
+  "<script", "javascript:", "<foreignobject", "<iframe", "<object", "<embed",
+  "<!entity", "<!doctype", 'href="http', "href='http", 'href="//', "href='//",
+  "url%(http", "url%(//", "@import", "%son%a+%s*=",
+}) do
+  assert(not icon_svg:lower():find(bad), "Forbidden SVG construct in icon.svg: " .. bad)
+end
+
 -- Check forbidden sandbox globals are not used as code calls in main.lua
 for _, forbidden in ipairs({
   "%f[%a_]os%.", "%f[%a_]io%.", "%f[%a_]package%.", "%f[%a_]require%s*%(",
@@ -122,6 +136,9 @@ local timers_after = {}
 local audio_plays = {}
 local audio_stops = 0
 local audio_gain = 0.475
+local is_online = true
+local dialog_active = true
+local dialog_closes = 0
 local audio_state = { active = false, playing = false, buffering = false, ended = false, pos = 0, dur = 0, error = "", generation = 0 }
 local fetch_handler = function(url) error("unexpected fetch: " .. tostring(url)) end
 
@@ -141,8 +158,9 @@ local function cyr_norm(s)
 end
 
 jarvis = {
-  settings = { pause_rewind_sec = 5, seek_step_sec = 30, volume = 100, preferred_reader = "" },
+  settings = { pause_rewind_sec = 5, seek_step_sec = 30, volume = 100, preferred_reader = "", speaker_bookmarks = false },
   now = function() return clock end,
+  online = function() return is_online end,
   log = function(s) logs[#logs + 1] = tostring(s) end,
   status = function(s) last_status = tostring(s) end,
   norm = cyr_norm,
@@ -162,6 +180,10 @@ jarvis = {
     every = function() return 1 end,
     after = function(ms, fn) timers_after[#timers_after + 1] = fn; return #timers_after end,
     cancel = function() end,
+  },
+  dialog = {
+    active = function() return dialog_active end,
+    close = function() dialog_closes = dialog_closes + 1; return dialog_active end,
   },
   fetch = function(url, opts) return fetch_handler(url, opts) end,
   audio = {
@@ -316,6 +338,9 @@ end
 init()
 local rep = music({ op = "play_playlist", args = { id = "book:5230" } })
 assert(rep.state.playing == true and state.chapter_idx == 1 and state.pos == 0)
+assert(rep.state.dur == 300.5, "expected chapter dur 300.5, got " .. tostring(rep.state.dur))
+assert(rep.state.total_pos == 0 and rep.state.total_dur == 540.5, "expected total 0/540.5, got " .. tostring(rep.state.total_pos) .. "/" .. tostring(rep.state.total_dur))
+assert(rep.state.chapter == 1 and rep.state.chapters == 2, "expected chapter 1/2")
 assert(audio_plays[#audio_plays].url:find("hash1_v1", 1, true))
 
 -- Advance time & simulate pause -> smart rewind by 5s
@@ -323,6 +348,8 @@ audio_state.pos = 120
 clock = clock + 15000
 on_tick()
 assert(state.books["5230"].pos == 120)
+local st_ch1 = remote_state()
+assert(st_ch1.pos == 120 and st_ch1.total_pos == 120 and st_ch1.total_dur == 540.5 and st_ch1.chapter == 1 and st_ch1.chapters == 2)
 
 music({ op = "pause" })
 assert(state.phase == "paused" and state.pos == 115, "pause should rewind 5s, got " .. tostring(state.pos))
@@ -333,6 +360,9 @@ assert(audio_plays[#audio_plays].start_sec == 115)
 -- Cross-chapter seek forward: 115 + 200 = 315 > 300.5 -> chapter 2 at ~14.5s
 music({ op = "seek", args = { delta = 200 } })
 assert(state.chapter_idx == 2 and state.pos > 14 and state.pos < 15)
+local st_ch2 = remote_state()
+assert(st_ch2.dur == 240 and st_ch2.chapter == 2 and st_ch2.chapters == 2)
+assert(math.abs(st_ch2.total_pos - 315.0) < 0.2, "expected total_pos ~315.0, got " .. tostring(st_ch2.total_pos))
 
 -- Cross-chapter seek backward: 14.5 - 30 = -15.5 -> chapter 1 at 300.5 - 15.5 = 285s
 music({ op = "seek", args = { delta = -30 } })
@@ -399,6 +429,100 @@ local search_tool = tools[1].handler({ query = "гарри поттер" })
 assert(search_tool:find("11675", 1, true))
 local lib_tool = tools[3].handler({ action = "favorites" })
 assert(lib_tool:find("5230", 1, true))
+
+-- 6. Auto-close dialog (jarvis.dialog.close) on playback tools, NOT on search/status/pause/stop
+local closes_before = dialog_closes
+tools[1].handler({ query = "гарри поттер" })
+assert(dialog_closes == closes_before, "search tool must not close dialog")
+tools[4].handler({ action = "status" })
+assert(dialog_closes == closes_before, "status tool must not close dialog")
+tools[2].handler({ book_id = "5230", chapter = 1 })
+assert(dialog_closes == closes_before + 1, "play tool should close dialog")
+tools[4].handler({ action = "next_chapter" })
+assert(dialog_closes == closes_before + 2, "next_chapter tool should close dialog")
+tools[4].handler({ action = "pause" })
+assert(dialog_closes == closes_before + 2, "pause tool must not close dialog")
+tools[4].handler({ action = "resume" })
+assert(dialog_closes == closes_before + 3, "resume tool should close dialog")
+tools[4].handler({ action = "stop" })
+assert(dialog_closes == closes_before + 3, "stop tool must not close dialog")
+local idle_st = remote_state()
+assert(idle_st.active == false and idle_st.dur == nil and idle_st.total_pos == nil and idle_st.chapter == nil)
+
+-- 7. Offline check (jarvis.online() == false) fails fast without hitting network
+is_online = false
+local offline_res = tools[1].handler({ query = "дюна" })
+assert(offline_res:find("Нет подключения к интернету", 1, true), "unexpected offline msg: " .. tostring(offline_res))
+is_online = true
+
+-- 8. Per-speaker bookmarks (disabled by default, independent positions when enabled)
+assert(cfg.speaker_bookmarks == false, "speaker_bookmarks must default to false")
+local sample_json_546 = sample_json:gsub("5230", "546"):gsub("Гарри Поттер и философский камень", "Узник Азкабана")
+local orig_fetch = fetch_handler
+fetch_handler = function(url)
+  if url:find("/ajax/book_data/546/", 1, true) then
+    return { ok = true, status = 200, body = sample_json_546 }
+  end
+  return orig_fetch(url)
+end
+configure({ pause_rewind_sec = 5, seek_step_sec = 30, volume = 100, preferred_reader = "", speaker_bookmarks = true })
+assert(cfg.speaker_bookmarks == true)
+
+local ctx_alice = { speaker = { id = "spk_alice", name = "Алиса" } }
+local ctx_bob = { speaker = { id = "spk_bob", name = "Боб" } }
+
+-- Alice starts book 5230 and reaches chapter 2, 90s
+command("включи книгу 5230", ctx_alice)
+assert(remote_state().active == true and remote_state().playing == true, "command should immediately mark buffering for adopt_from_command")
+flush_timers()
+assert(state.active_speaker_id == "spk_alice" and state.book_id == "5230" and state.chapter_idx == 1)
+music({ op = "seek", args = { delta = 390 } }) -- -> chapter 2, ~89.5s
+assert(state.chapter_idx == 2 and state.pos > 89 and state.pos < 90)
+command("останови книгу", ctx_alice)
+assert(state.phase == "idle" and state.book_id == "" and state.active_speaker_id == "")
+
+-- Bob opens the SAME book 5230 -> starts fresh at chapter 1, 0s (does NOT jump to Alice's chapter 2!)
+command("включи книгу 5230", ctx_bob)
+flush_timers()
+assert(state.active_speaker_id == "spk_bob" and state.book_id == "5230" and state.chapter_idx == 1 and state.pos == 0)
+audio_state.pos = 40
+clock = clock + 15000
+on_tick()
+command("включи книгу 546", ctx_bob)
+flush_timers()
+assert(state.book_id == "546" and state.active_speaker_id == "spk_bob")
+command("останови книгу", ctx_bob)
+
+-- Reload from storage to confirm speaker bookmarks survive restart
+load_storage()
+local alice_status = command("что за книга", ctx_alice)
+assert(alice_status and alice_status:find("глава 2", 1, true), "Alice status should remember chapter 2: " .. tostring(alice_status))
+local bob_status = command("что за книга", ctx_bob)
+assert(bob_status and bob_status:find("Узник Азкабана", 1, true), "Bob status should remember book 546: " .. tostring(bob_status))
+
+-- Alice says "продолжи книгу" -> resumes book 5230 at chapter 2 (~84.5s after 5s smart rewind)
+command("продолжи книгу", ctx_alice)
+assert(remote_state().active == true and remote_state().playing == true)
+flush_timers()
+assert(state.book_id == "5230" and state.chapter_idx == 2 and state.pos > 84 and state.pos < 85, "Alice resume pos: " .. tostring(state.pos))
+
+-- Bob says "продолжи книгу" -> resumes book 546 at chapter 1
+command("продолжи книгу", ctx_bob)
+flush_timers()
+assert(state.book_id == "546" and state.chapter_idx == 1)
+command("останови книгу", ctx_bob)
+
+-- Music provider op="play" with args.speaker (from core play_music) respects speaker bookmarks
+music({ op = "play", args = { query = "", speaker = ctx_alice.speaker } })
+assert(state.book_id == "5230" and state.chapter_idx == 2 and state.active_speaker_id == "spk_alice")
+halt(false)
+
+-- Command "следующая глава" when idle immediately marks buffering for adopt_from_command
+command("следующая глава", ctx_alice)
+assert(remote_state().active == true and remote_state().playing == true)
+flush_timers()
+assert(state.book_id == "5230")
+halt(false)
 
 print("All knigavuhe plugin tests passed!")
 ]=]
