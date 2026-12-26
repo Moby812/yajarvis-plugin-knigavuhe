@@ -28,6 +28,16 @@ for _, forbidden in ipairs({
   assert(not code:find(forbidden), "Forbidden sandbox identifier matched: " .. forbidden)
 end
 
+-- Validate plugin.json spoiler grouping
+local pj_f = assert(io.open("plugin.json", "r"))
+local pj_raw = pj_f:read("*a")
+pj_f:close()
+for _, key in ipairs({ "pause_rewind_sec", "seek_step_sec", "volume", "speaker_bookmarks" }) do
+  local block = pj_raw:match('"key"%s*:%s*"' .. key .. '"(.-)}')
+  assert(block and block:find('"section"%s*:%s*"Дополнительно"'), "Setting " .. key .. " must be in Дополнительно spoiler")
+end
+assert(pj_raw:find('"key"%s*:%s*"default_sleep_min"'), "default_sleep_min setting missing")
+
 local ret_pos = assert(code:find("\nreturn {\n  init = init,", 1, true))
 
 local test_body = [=[
@@ -541,6 +551,41 @@ configure({
 local st_ov = remote_state()
 assert(st_ov.display and st_ov.display.mode == "elapsed" and st_ov.display.chapter == true)
 assert(st_ov.chapter == 1 and st_ov.chapters == 2)
+halt(false)
+
+-- 10. Default auto-sleep timer (off by default; auto-arms on play/resume, does not reset on chapter change)
+assert(cfg.default_sleep_min == 0, "default_sleep_min must default to 0")
+configure({
+  pause_rewind_sec = 5, seek_step_sec = 30, volume = 100, preferred_reader = "", speaker_bookmarks = false,
+  clock_display = "До конца книги", clock_show_chapter = true, default_sleep_min = 30,
+})
+music({ op = "play_playlist", args = { id = "book:5230", index = 0 } })
+assert(state.sleep_is_auto == true and state.sleep_until_ms == clock + 30 * 60 * 1000)
+local original_deadline = state.sleep_until_ms
+-- Live audio.state().pos is reflected immediately in remote_state() without waiting for on_tick()
+state.phase = "playing"
+audio_state.pos = 42.3
+assert(math.abs(remote_state().pos - 42.3) < 0.05, "remote_state should read live audio pos")
+-- Auto-advancing to chapter 2 keeps the same auto-sleep deadline
+clock = clock + 10 * 60 * 1000
+audio_state.playing = false
+audio_state.ended = true
+audio_state.error = ""
+on_tick()
+assert(state.chapter_idx == 2 and state.sleep_until_ms == original_deadline)
+-- Reaching deadline pauses playback
+clock = original_deadline + 1000
+on_tick()
+assert(state.phase == "paused" and state.sleep_until_ms == 0)
+-- Resuming re-arms default sleep timer cleanly
+music({ op = "resume" })
+assert(state.sleep_is_auto == true and state.sleep_until_ms == clock + 30 * 60 * 1000)
+-- Disabling default_sleep_min cancels auto-armed timer immediately
+configure({
+  pause_rewind_sec = 5, seek_step_sec = 30, volume = 100, preferred_reader = "", speaker_bookmarks = false,
+  clock_display = "До конца книги", clock_show_chapter = true, default_sleep_min = 0,
+})
+assert(state.sleep_until_ms == 0 and state.sleep_is_auto == false)
 halt(false)
 
 print("All knigavuhe plugin tests passed!")

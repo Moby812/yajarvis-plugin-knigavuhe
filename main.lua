@@ -217,6 +217,7 @@ local cfg = {
   speaker_bookmarks = false,
   clock_display_mode = "total_remaining",
   clock_show_chapter = true,
+  default_sleep_min = 0,
 }
 
 local state = {
@@ -235,6 +236,7 @@ local state = {
   last_progress_save_ms = 0,
   sleep_until_ms = 0,
   sleep_end_of_chapter = false,
+  sleep_is_auto = false,
   active_speaker_id = "",
   -- Persistent data (jarvis.store)
   books = {}, -- map[book_id] = saved record
@@ -1157,8 +1159,29 @@ local function build_book_playlist_item(rec_or_card, is_generated)
   }
 end
 
+local function arm_default_sleep()
+  if cfg.default_sleep_min > 0 then
+    state.sleep_end_of_chapter = false
+    state.sleep_until_ms = jarvis.now() + cfg.default_sleep_min * 60 * 1000
+    state.sleep_is_auto = true
+  end
+end
+
 local function remote_state()
   local active = is_active()
+  if state.phase == "playing" and jarvis.audio then
+    local ok_a, ast = pcall(jarvis.audio.state)
+    if ok_a and type(ast) == "table" and tonumber(ast.generation) == state.audio_gen and ast.playing then
+      local live_pos = tonumber(ast.pos)
+      if live_pos and live_pos >= 0 then
+        state.pos = live_pos
+      end
+      local live_dur = tonumber(ast.dur)
+      if live_dur and live_dur > 0 then
+        state.dur = live_dur
+      end
+    end
+  end
   local status_text
   if state.phase == "idle" then
     status_text = state.error ~= "" and state.error or "Аудиокнига не играет"
@@ -1297,6 +1320,9 @@ local function halt(pause)
     persist_current_progress(pause == true)
   end
   stop_audio_only()
+  state.sleep_until_ms = 0
+  state.sleep_end_of_chapter = false
+  state.sleep_is_auto = false
   if pause and is_active() and state.book_id ~= "" then
     state.phase = "paused"
   else
@@ -1307,8 +1333,6 @@ local function halt(pause)
     state.track = empty_track()
     state.pos = 0
     state.dur = 0
-    state.sleep_until_ms = 0
-    state.sleep_end_of_chapter = false
     state.error = ""
   end
   update_status_badge()
@@ -1384,6 +1408,8 @@ local function open_and_play_book(book_id_or_path, chapter_idx, start_sec, resta
     id = resolve_book_id(raw)
   end
   local book_data = fetch_book_data(id, false)
+  local was_playing = is_playing()
+  local prev_book = state.book_id
   if is_active() and state.book_id ~= "" and state.book_id ~= book_data.id then
     persist_current_progress(false)
   end
@@ -1422,7 +1448,13 @@ local function open_and_play_book(book_id_or_path, chapter_idx, start_sec, resta
   state.consecutive_errors = 0
   state.retried_refresh = false
   local eff_sid = speaker_id ~= nil and sid or ""
-  return start_chapter(book_data, target_ch, target_sec, eff_sid, speaker_name), book_data
+  local tr = start_chapter(book_data, target_ch, target_sec, eff_sid, speaker_name)
+  if (not was_playing or prev_book ~= book_data.id)
+    and (state.sleep_is_auto or (state.sleep_until_ms == 0 and not state.sleep_end_of_chapter))
+  then
+    arm_default_sleep()
+  end
+  return tr, book_data
 end
 
 local function advance_chapter(delta, manual)
@@ -1492,6 +1524,7 @@ local function on_tick()
   if state.sleep_until_ms > 0 and now >= state.sleep_until_ms then
     state.sleep_until_ms = 0
     state.sleep_end_of_chapter = false
+    state.sleep_is_auto = false
     jarvis.log("Книга в ухе: сработал таймер сна")
     halt(true)
     return
@@ -1860,6 +1893,18 @@ local function apply_settings(s)
     cfg.clock_display_mode = CLOCK_DISPLAY_MODES[raw_disp] or ""
   end
   cfg.clock_show_chapter = s.clock_show_chapter ~= false
+  local prev_sleep = cfg.default_sleep_min
+  cfg.default_sleep_min = clamp(math.floor(tonumber(s.default_sleep_min) or 0), 0, 180)
+  if is_playing() then
+    if cfg.default_sleep_min == 0 and state.sleep_is_auto then
+      state.sleep_until_ms = 0
+      state.sleep_is_auto = false
+    elseif cfg.default_sleep_min > 0 and cfg.default_sleep_min ~= prev_sleep
+      and (state.sleep_is_auto or (state.sleep_until_ms == 0 and not state.sleep_end_of_chapter))
+    then
+      arm_default_sleep()
+    end
+  end
   apply_audio_gain()
   update_status_badge()
 end
@@ -2048,6 +2093,9 @@ function music(req)
     if state.phase == "paused" and state.book_id ~= "" then
       local book_data = fetch_book_data(state.book_id, false)
       local tr = start_chapter(book_data, state.chapter_idx, state.pos)
+      if state.sleep_until_ms == 0 and not state.sleep_end_of_chapter then
+        arm_default_sleep()
+      end
       return ok_reply(tr)
     end
     if state.last_book_id ~= "" then
@@ -2174,16 +2222,19 @@ function command(text, ctx)
   elseif act.kind == "sleep_cancel" then
     state.sleep_until_ms = 0
     state.sleep_end_of_chapter = false
+    state.sleep_is_auto = false
     return "Таймер сна отменён."
   elseif act.kind == "sleep_chapter" then
     if not is_active() then return "Сейчас книга не играет." end
     state.sleep_until_ms = 0
     state.sleep_end_of_chapter = true
+    state.sleep_is_auto = false
     return "Остановлю книгу в конце этой главы."
   elseif act.kind == "sleep_minutes" then
     if not is_active() then return "Сейчас книга не играет." end
     state.sleep_end_of_chapter = false
     state.sleep_until_ms = jarvis.now() + act.seconds * 1000
+    state.sleep_is_auto = false
     return "Выключу книгу через " .. format_duration(act.seconds) .. "."
   elseif act.kind == "like" then
     if state.book_id == "" then return "Сейчас книга не играет." end
@@ -2570,15 +2621,18 @@ local tools = {
         local mins = (val and val > 0) and val or 15
         state.sleep_end_of_chapter = false
         state.sleep_until_ms = jarvis.now() + mins * 60 * 1000
+        state.sleep_is_auto = false
         return "Выключу книгу через " .. format_duration(mins * 60) .. "."
       elseif act == "sleep_chapter" then
         if not is_active() then return "Сейчас книга не играет." end
         state.sleep_until_ms = 0
         state.sleep_end_of_chapter = true
+        state.sleep_is_auto = false
         return "Остановлю книгу в конце этой главы."
       elseif act == "sleep_cancel" then
         state.sleep_until_ms = 0
         state.sleep_end_of_chapter = false
+        state.sleep_is_auto = false
         return "Таймер сна отменён."
       end
       return "Неизвестная команда управления."
