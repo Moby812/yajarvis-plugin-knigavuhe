@@ -28,7 +28,7 @@ for _, forbidden in ipairs({
   assert(not code:find(forbidden), "Forbidden sandbox identifier matched: " .. forbidden)
 end
 
--- Validate plugin.json spoiler grouping
+-- Validate plugin.json v1.3.0 manifest fields (spoiler, types, live_page, widgets, visible_if, actions)
 local pj_f = assert(io.open("plugin.json", "r"))
 local pj_raw = pj_f:read("*a")
 pj_f:close()
@@ -37,6 +37,11 @@ for _, key in ipairs({ "pause_rewind_sec", "seek_step_sec", "volume", "speaker_b
   assert(block and block:find('"section"%s*:%s*"Дополнительно"'), "Setting " .. key .. " must be in Дополнительно spoiler")
 end
 assert(pj_raw:find('"key"%s*:%s*"default_sleep_min"'), "default_sleep_min setting missing")
+assert(pj_raw:find('"types"%s*:%s*%[%s*"music"%s*,%s*"widget"%s*%]'), "types must include music and widget")
+assert(pj_raw:find('"live_page"%s*:%s*true'), "live_page must be true")
+assert(pj_raw:find('"widgets"%s*:%s*%[') and pj_raw:find('"id"%s*:%s*"reading"'), "reading widget declaration missing")
+assert(pj_raw:find('"visible_if"%s*:%s*%['), "visible_if on clock_show_chapter missing")
+assert(pj_raw:find('"id"%s*:%s*"manage%-shelf"'), "manage-shelf action missing")
 
 local ret_pos = assert(code:find("\nreturn {\n  init = init,", 1, true))
 
@@ -143,6 +148,8 @@ local store_data = {}
 local last_status = ""
 local logs = {}
 local timers_after = {}
+local async_fetches = {}
+local sync_fetch_count = 0
 local audio_plays = {}
 local audio_stops = 0
 local audio_gain = 0.475
@@ -195,7 +202,13 @@ jarvis = {
     active = function() return dialog_active end,
     close = function() dialog_closes = dialog_closes + 1; return dialog_active end,
   },
-  fetch = function(url, opts) return fetch_handler(url, opts) end,
+  fetch = function(url, opts)
+    sync_fetch_count = sync_fetch_count + 1
+    return fetch_handler(url, opts)
+  end,
+  fetch_async = function(url, opts, cb)
+    async_fetches[#async_fetches + 1] = { url = url, opts = opts, cb = cb }
+  end,
   audio = {
     play = function(url, opts)
       audio_state.generation = audio_state.generation + 1
@@ -223,6 +236,19 @@ local function flush_timers()
   local q = timers_after
   timers_after = {}
   for _, fn in ipairs(q) do fn() end
+end
+
+local function flush_async()
+  local q = async_fetches
+  async_fetches = {}
+  for _, req in ipairs(q) do
+    local ok, res = pcall(fetch_handler, req.url, req.opts)
+    if ok then
+      req.cb(res)
+    else
+      req.cb({ ok = false, status = 0, error = tostring(res) })
+    end
+  end
 end
 
 -- 1. HTML listing parser tests (desktop + mobile + slug-only + litres + entities)
@@ -597,6 +623,205 @@ configure({
 })
 assert(state.sleep_until_ms == 0 and state.sleep_is_auto == false)
 halt(false)
+
+-- 11. can_prev in build_snapshot() (NowPlaying.svelte 0.11.8+)
+music({ op = "play_playlist", args = { id = "book:5230", index = 0 } })
+assert(build_snapshot().can_prev == false, "chapter 1 at 0s must disable prev")
+state.phase = "playing"
+audio_state.pos = 12
+assert(build_snapshot().can_prev == true, "chapter 1 past 8s must enable prev (restart chapter)")
+music({ op = "next" })
+audio_state.pos = 0
+assert(state.chapter_idx == 2 and build_snapshot().can_prev == true, "chapter 2 at 0s must enable prev")
+halt(false)
+
+-- 12. Async catalog prefetch & stale-while-revalidate (jarvis.fetch_async 0.11.9+)
+state.catalog_cache = {}
+state.catalog_inflight = {}
+async_fetches = {}
+timers_after = {}
+init()
+flush_timers()
+assert(#async_fetches == 1 and async_fetches[1].url:find("/popular/", 1, true), "init should warm up /popular/ async")
+flush_async()
+assert(state.catalog_cache["/popular/"] and #state.catalog_cache["/popular/"].items == 3)
+local sync_before = sync_fetch_count
+local lib_async = music({ op = "library", args = { refresh = true } }).value
+assert(sync_fetch_count == sync_before, "library refresh with cache must not block on sync fetch")
+assert(#async_fetches == 1, "stale/refresh library should trigger background fetch_async")
+assert(#lib_async.playlists >= 2)
+flush_async()
+
+-- Background book_data refresh near URL expiry via fetch_async
+music({ op = "play_playlist", args = { id = "book:5230", index = 0 } })
+state.phase = "playing"
+state.book_cache["5230"].fetched_at = clock - (BOOK_URL_TTL_MS - 1800 * 1000)
+state.last_progress_save_ms = clock - PROGRESS_SAVE_INTERVAL_MS - 100
+async_fetches = {}
+on_tick()
+assert(#async_fetches == 1 and async_fetches[1].url:find("/ajax/book_data/5230/", 1, true), "near-expiry book should pre-refresh async")
+flush_async()
+assert(state.book_cache["5230"].fetched_at == clock)
+halt(false)
+
+-- 13. ctx.speaker support in knigavuhe_control & knigavuhe_library tools (0.11.9+)
+configure({
+  pause_rewind_sec = 5, seek_step_sec = 30, volume = 100, preferred_reader = "", speaker_bookmarks = true,
+  clock_display = "До конца книги", clock_show_chapter = true, default_sleep_min = 0,
+})
+local alice_st_tool = tools[4].handler({ action = "status" }, ctx_alice)
+assert(alice_st_tool:find("Гарри Поттер", 1, true) and alice_st_tool:find("глава 2", 1, true), "control status must use ctx.speaker: " .. alice_st_tool)
+local bob_st_tool = tools[4].handler({ action = "status" }, ctx_bob)
+assert(bob_st_tool:find("Узник Азкабана", 1, true), "control status for Bob: " .. bob_st_tool)
+local alice_list_tool = tools[3].handler({ action = "list" }, ctx_alice)
+assert(alice_list_tool:find("^1%. Гарри Поттер") and alice_list_tool:find("глава 2", 1, true), "library list must prioritize Alice's book & progress: " .. alice_list_tool)
+local bob_resume_tool = tools[4].handler({ action = "resume" }, ctx_bob)
+assert(bob_resume_tool:find("Продолжаю", 1, true) and state.book_id == "546" and state.active_speaker_id == "spk_bob")
+halt(false)
+local bob_goto_tool = tools[4].handler({ action = "goto_chapter", value = 2 }, ctx_bob)
+assert(bob_goto_tool:find("Глава 2", 1, true) and state.book_id == "546" and state.chapter_idx == 2)
+halt(false)
+
+-- 14. Live settings page (page_render 0.11.9+)
+music({ op = "play_playlist", args = { id = "book:5230", index = 0 } })
+command("выключи книгу через 20 минут")
+local pr_off = page_render({ values = { clock_display = "Часы", speaker_bookmarks = false } })
+assert(pr_off.fields.clock_show_chapter and pr_off.fields.clock_show_chapter.hidden == true, "clock_show_chapter should hide when clock_display=Часы")
+local pr_rem = page_render({ values = { clock_display = "До конца книги", speaker_bookmarks = true } })
+assert(pr_rem.fields.clock_show_chapter.hidden == false and pr_rem.fields.clock_show_chapter.hint:find("1%-2"))
+assert(pr_rem.fields.clock_display.hint:find("осталось", 1, true))
+assert(pr_rem.fields.default_sleep_min.hint:find("активен таймер сна", 1, true))
+assert(pr_rem.fields.preferred_reader.hint:find("Александр Клюквин", 1, true))
+assert(pr_rem.fields.speaker_bookmarks.hint:find("Алиса", 1, true) or pr_rem.fields.speaker_bookmarks.hint:find("Боб", 1, true))
+
+-- 15. Home screen widget (widget_render & widget_action 0.11.9+)
+local w_active = widget_render({ id = "reading" })
+assert(w_active.title:find("Гарри Поттер", 1, true) and w_active.badge == "Читает" and w_active.accent == "ok")
+assert(w_active.blocks[1].type == "progress" and w_active.blocks[1].label:find("Глава 1 из 2", 1, true))
+-- Row 1: Pause/Resume, Prev, Next, Favorite (rightmost)
+assert(w_active.blocks[2].type == "actions" and #w_active.blocks[2].items == 4)
+assert(w_active.blocks[2].items[1].action == "pause")
+assert(w_active.blocks[2].items[2].action == "prev-chapter")
+assert(w_active.blocks[2].items[3].action == "next-chapter")
+assert(w_active.blocks[2].items[4].action == "toggle-like")
+-- Row 2: Sleep timer buttons
+assert(w_active.blocks[3].type == "actions" and #w_active.blocks[3].items >= 2)
+-- Shelf rows: 1 book per row as toggle blocks (active book checked=true, other checked=false)
+assert(w_active.blocks[4] and w_active.blocks[4].type == "toggle" and w_active.blocks[4].action == "book-5230" and w_active.blocks[4].checked == true)
+assert(w_active.blocks[5] and w_active.blocks[5].type == "toggle" and w_active.blocks[5].action == "book-546" and w_active.blocks[5].checked == false)
+for bi = 2, 3 do
+  for _, btn in ipairs(w_active.blocks[bi].items) do
+    assert(btn.action:match("^[a-z0-9][a-z0-9%-]+$"), "invalid widget action id: " .. tostring(btn.action))
+    assert(utf8.len(btn.label) <= 48, "widget button label > 48 chars: " .. tostring(btn.label))
+  end
+end
+
+local wa_pause = widget_action({ id = "reading", action = "pause" })
+assert(state.phase == "paused" and wa_pause.badge == "Пауза" and wa_pause.message:find("паузу", 1, true))
+local wa_resume = widget_action({ id = "reading", action = "resume" })
+assert(is_playing() and wa_resume.badge == "Читает")
+local wa_sleep1 = widget_action({ id = "reading", action = "sleep-add" })
+assert(state.sleep_until_ms == clock + 15 * 60 * 1000 and wa_sleep1.message:find("15 мин", 1, true))
+local wa_sleep2 = widget_action({ id = "reading", action = "sleep-add" })
+assert(state.sleep_until_ms == clock + 30 * 60 * 1000 and wa_sleep2.message:find("30 мин", 1, true))
+local wa_sleep_ch = widget_action({ id = "reading", action = "sleep-chapter" })
+assert(state.sleep_end_of_chapter == true and wa_sleep_ch.message:find("конце главы", 1, true))
+local wa_sleep_cancel = widget_action({ id = "reading", action = "sleep-cancel" })
+assert(state.sleep_end_of_chapter == false and state.sleep_until_ms == 0)
+local wa_next = widget_action({ id = "reading", action = "next-chapter" })
+assert(state.chapter_idx == 2 and wa_next.blocks[1].label:find("Глава 2 из 2", 1, true))
+local wa_prev = widget_action({ id = "reading", action = "prev-chapter" })
+assert(state.chapter_idx == 1 and wa_prev.blocks[1].label:find("Глава 1 из 2", 1, true))
+local wa_toggle_other = widget_action({ id = "reading", action = "book-546", payload = { checked = true } })
+assert(state.book_id == "546" and wa_toggle_other.title:find("Узник Азкабана", 1, true) and wa_toggle_other.blocks[4].checked == true)
+local wa_toggle_off = widget_action({ id = "reading", action = "book-546", payload = { checked = false } })
+assert(state.phase == "paused" and wa_toggle_off.blocks[4].checked == false)
+-- Switch back to 5230 via toggle so subsequent shelf tests keep 5230 active
+widget_action({ id = "reading", action = "book-5230", payload = { checked = true } })
+assert(state.book_id == "5230" and is_playing())
+local was_liked = state.books["5230"].liked
+local wa_like = widget_action({ id = "reading", action = "toggle-like" })
+assert(state.books["5230"].liked == (not was_liked) and wa_like.message ~= "")
+
+-- 15b. Widget auto-hides finished (>=99%) books + "Показать прослушанные (N)" + Variant A delete mode
+-- Initially neither 5230 nor 546 is finished -> no "Показать прослушанные" button, only "Убрать книги"
+local w_no_fin = widget_render({ id = "reading" })
+local footer_no_fin = w_no_fin.blocks[#w_no_fin.blocks]
+assert(footer_no_fin.type == "actions" and #footer_no_fin.items == 1 and footer_no_fin.items[1].action == "delete-mode")
+
+-- Mark 546 as 100% finished -> hidden from shelf toggles, "Показать прослушанные (1)" appears
+state.books["546"].pct = 100
+local w_with_fin = widget_render({ id = "reading" })
+for _, blk in ipairs(w_with_fin.blocks) do
+  assert(not (blk.type == "toggle" and blk.action == "book-546"), "finished book 546 must be hidden automatically")
+end
+local footer_fin = w_with_fin.blocks[#w_with_fin.blocks]
+assert(footer_fin.type == "actions" and footer_fin.items[1].action == "toggle-finished" and footer_fin.items[1].label == "Показать прослушанные (1)")
+assert(footer_fin.items[2].action == "delete-mode")
+
+-- Toggle show finished -> 546 reappears in list & button changes to "Скрыть прослушанные"
+local w_shown_fin = widget_action({ id = "reading", action = "toggle-finished" })
+local saw_546 = false
+for _, blk in ipairs(w_shown_fin.blocks) do
+  if blk.type == "toggle" and blk.action == "book-546" then saw_546 = true end
+end
+assert(saw_546, "toggling show finished must reveal book 546")
+assert(w_shown_fin.blocks[#w_shown_fin.blocks].items[1].label == "Скрыть прослушанные")
+
+-- Variant A delete mode: enter -> pick 546 -> cancel -> pick 546 -> confirm delete
+local w_del_list = widget_action({ id = "reading", action = "delete-mode" })
+assert(w_del_list.badge == "Удаление" and w_del_list.accent == "bad")
+assert(w_del_list.blocks[1].type == "actions" and w_del_list.blocks[1].items[1].action == "delete-pick")
+local w_del_confirm = widget_action({ id = "reading", action = "delete-pick", payload = { id = "546" } })
+assert(w_del_confirm.badge == "Удаление" and w_del_confirm.blocks[2].items[1].action == "delete-confirm")
+local w_del_cancel = widget_action({ id = "reading", action = "delete-cancel" })
+assert(state.widget_delete_mode == true and state.widget_confirm_delete_id == "" and w_del_cancel.badge == "Удаление")
+local w_del_done = widget_action({ id = "reading", action = "delete-done" })
+assert(state.widget_delete_mode == false and w_del_done.badge == "Читает")
+
+-- Add a temporary 3rd book and delete it via widget confirmation flow
+state.books["777"] = {
+  id = "777", title = "Временная книга", author = "Тест", reader = "", series = "",
+  cover = "", path = "/book/777/", chapter = 1, pos = 0, chapter_count = 5,
+  total_duration = 600, pct = 10, liked = false, updated_at = clock,
+}
+widget_action({ id = "reading", action = "delete-mode" })
+widget_action({ id = "reading", action = "delete-pick", payload = { id = "777" } })
+local w_deleted = widget_action({ id = "reading", action = "delete-confirm", payload = { id = "777" } })
+assert(state.books["777"] == nil and state.widget_delete_mode == false and w_deleted.message:find("Временная книга", 1, true))
+-- Restore 546 unfinished for subsequent tests
+state.books["546"].pct = 10
+state.widget_show_finished = false
+
+-- 16. Shelf management panel_action (reset & remove)
+local ms1 = panel_action({ action = "manage-shelf", step = "", value = "" })
+assert(ms1.prompt and ms1.prompt.step == "pick-book" and ms1.prompt.type == "select" and #ms1.prompt.options == 2)
+local ms2 = panel_action({ action = "manage-shelf", step = "pick-book", value = "5230" })
+assert(ms2.prompt and ms2.prompt.step == "shelf-op" and #ms2.prompt.options == 3)
+local ms_reset = panel_action({ action = "manage-shelf", step = "shelf-op", value = "reset:5230" })
+assert(ms_reset.message:find("сброшен", 1, true) and state.books["5230"].chapter == 1 and state.books["5230"].pos == 0 and state.phase == "idle")
+local ms_del = panel_action({ action = "manage-shelf", step = "shelf-op", value = "remove:5230" })
+assert(ms_del.message:find("Удалил", 1, true) and state.books["5230"] == nil and state.last_book_id == "546")
+
+-- Empty shelf widget view & manage-shelf empty state after removing last book
+local ms_del2 = panel_action({ action = "manage-shelf", step = "shelf-op", value = "remove:546" })
+assert(ms_del2.message:find("Удалил", 1, true) and state.last_book_id == "")
+local w_empty = widget_render({ id = "reading" })
+assert(w_empty.badge == "Полка пуста" and w_empty.blocks[1].type == "text")
+local ms_empty = panel_action({ action = "manage-shelf", step = "", value = "" })
+assert(ms_empty.prompt == nil and ms_empty.message:find("нет сохранённых книг", 1, true))
+
+-- 17. Backwards compatibility on YaJarvis 0.11.6-0.11.8 (without jarvis.fetch_async)
+local saved_fetch_async = jarvis.fetch_async
+jarvis.fetch_async = nil
+state.catalog_cache = {}
+timers_after = {}
+init()
+assert(#timers_after == 0, "init without fetch_async must not schedule async warmup")
+local sync_before_compat = sync_fetch_count
+local lib_compat = music({ op = "library", args = { refresh = true } }).value
+assert(sync_fetch_count == sync_before_compat + 1 and #lib_compat.playlists >= 3)
+jarvis.fetch_async = saved_fetch_async
 
 print("All knigavuhe plugin tests passed!")
 ]=]

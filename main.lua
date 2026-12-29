@@ -248,7 +248,13 @@ local state = {
   -- RAM caches
   book_cache = {}, -- map[book_id] = { data = ..., fetched_at = ms }
   catalog_cache = {}, -- map[path] = { items = ..., fetched_at = ms }
+  catalog_inflight = {}, -- map[path] = true
+  book_refresh_inflight = {}, -- map[book_id] = true
   last_search = {},
+  -- Widget UI state (in-memory)
+  widget_show_finished = false,
+  widget_delete_mode = false,
+  widget_confirm_delete_id = "",
 }
 
 local function close_dialog_after_reply()
@@ -270,6 +276,15 @@ end
 
 local function is_active()
   return state.phase ~= "idle"
+end
+
+local function clip_utf8(s, max_chars)
+  local txt = trim(s)
+  local len = utf8.len(txt)
+  if not len or len <= max_chars then return txt end
+  local cut = utf8.offset(txt, max_chars)
+  if not cut then return txt end
+  return txt:sub(1, cut - 1) .. "…"
 end
 
 local function short_people_list(raw, max_names)
@@ -1118,6 +1133,70 @@ local function api_catalog(path, force_refresh)
   return cards
 end
 
+local function refresh_catalog_async(path)
+  if type(jarvis.fetch_async) ~= "function" then return false end
+  if state.catalog_inflight[path] then return true end
+  if type(jarvis.online) == "function" then
+    local ok_net, is_online = pcall(jarvis.online)
+    if ok_net and is_online == false then return false end
+  end
+  state.catalog_inflight[path] = true
+  local ok_call = pcall(jarvis.fetch_async, SITE .. path, {
+    method = "GET",
+    timeout_ms = 10000,
+  }, function(resp)
+    state.catalog_inflight[path] = nil
+    if type(resp) == "table" and resp.ok and type(resp.body) == "string" then
+      local ok_parse, raw_cards = pcall(parse_listing_html, resp.body)
+      if ok_parse and type(raw_cards) == "table" then
+        local cards = filter_and_sort_cards(raw_cards, nil)
+        state.catalog_cache[path] = { items = cards, fetched_at = jarvis.now() }
+      end
+    end
+  end)
+  if not ok_call then
+    state.catalog_inflight[path] = nil
+    return false
+  end
+  return true
+end
+
+local function maybe_refresh_book_async(book_id)
+  if type(jarvis.fetch_async) ~= "function" then return false end
+  local id = trim(book_id)
+  if id == "" or state.book_refresh_inflight[id] then return false end
+  local cached = state.book_cache[id]
+  if not cached or not cached.data then return false end
+  local now = jarvis.now()
+  local age_due = (now - (cached.fetched_at or 0)) >= (BOOK_URL_TTL_MS - 3600 * 1000)
+  local refresh_at_ms = (tonumber(cached.data.url_refresh_at) or 0) * 1000
+  local url_due = refresh_at_ms > 0 and now >= (refresh_at_ms - 2 * 3600 * 1000)
+  if not age_due and not url_due then return false end
+  if type(jarvis.online) == "function" then
+    local ok_net, is_online = pcall(jarvis.online)
+    if ok_net and is_online == false then return false end
+  end
+  state.book_refresh_inflight[id] = true
+  local url = SITE .. "/ajax/book_data/" .. jarvis.urlencode(id) .. "/"
+  local ok_call = pcall(jarvis.fetch_async, url, {
+    method = "GET",
+    timeout_ms = 12000,
+  }, function(resp)
+    state.book_refresh_inflight[id] = nil
+    if type(resp) == "table" and resp.ok and type(resp.body) == "string" then
+      local ok_parse, data = pcall(parse_book_data_json, resp.body, id)
+      if ok_parse and type(data) == "table" then
+        state.book_cache[data.id] = { data = data, fetched_at = jarvis.now() }
+      end
+    end
+  end)
+  if not ok_call then
+    state.book_refresh_inflight[id] = nil
+    return false
+  end
+  return true
+end
+
 -- Chapter & Snapshot builders -------------------------------------------------
 
 local function build_chapter_track(book_data, ch, pct)
@@ -1184,8 +1263,7 @@ local function trigger_chapter_banner()
   end
 end
 
-local function remote_state()
-  local active = is_active()
+local function sync_live_audio_pos()
   if state.phase == "playing" and jarvis.audio then
     local ok_a, ast = pcall(jarvis.audio.state)
     if ok_a and type(ast) == "table" and tonumber(ast.generation) == state.audio_gen and ast.playing then
@@ -1199,6 +1277,11 @@ local function remote_state()
       end
     end
   end
+end
+
+local function remote_state()
+  local active = is_active()
+  sync_live_audio_pos()
   local status_text
   if state.phase == "idle" then
     status_text = state.error ~= "" and state.error or "Аудиокнига не играет"
@@ -1268,6 +1351,7 @@ end
 
 local function build_snapshot()
   local active = is_active()
+  sync_live_audio_pos()
   local next_list = {}
   local remaining_chapters = 0
   if active and state.book_id ~= "" then
@@ -1317,6 +1401,7 @@ local function build_snapshot()
     dur = dur,
     next = arr(next_list),
     queue = remaining_chapters,
+    can_prev = active and (state.chapter_idx > 1 or (state.pos or 0) > 8),
     can_next = remaining_chapters > 0 or state.repeat_mode == "all",
     can_reorder = false,
     repeat_mode = state.repeat_mode,
@@ -1578,6 +1663,7 @@ local function on_tick()
     if now - state.last_progress_save_ms >= PROGRESS_SAVE_INTERVAL_MS then
       persist_current_progress(false)
       update_status_badge()
+      maybe_refresh_book_async(state.book_id)
     end
   elseif ast.ended then
     local err = trim(ast.error)
@@ -1948,6 +2034,11 @@ function init()
   load_storage()
   apply_settings(jarvis.settings)
   jarvis.timers.every(500, on_tick)
+  if type(jarvis.fetch_async) == "function" then
+    jarvis.timers.after(1500, function()
+      refresh_catalog_async("/popular/")
+    end)
+  end
 end
 
 function configure(s)
@@ -2007,8 +2098,20 @@ function music(req)
       pls[#pls + 1] = build_book_playlist_item(rec, false)
     end
 
-    local ok_pop, pop_cards = pcall(api_catalog, "/popular/", refresh)
-    if ok_pop and type(pop_cards) == "table" then
+    local pop_cards = nil
+    local cached_pop = state.catalog_cache["/popular/"]
+    if cached_pop and type(cached_pop.items) == "table" and type(jarvis.fetch_async) == "function" then
+      pop_cards = cached_pop.items
+      if refresh or (jarvis.now() - (cached_pop.fetched_at or 0)) >= CATALOG_TTL_MS then
+        refresh_catalog_async("/popular/")
+      end
+    else
+      local ok_pop, fetched_pop = pcall(api_catalog, "/popular/", refresh)
+      if ok_pop and type(fetched_pop) == "table" then
+        pop_cards = fetched_pop
+      end
+    end
+    if type(pop_cards) == "table" then
       for _, c in ipairs(pop_cards) do
         if c.id == "" or not seen_ids[c.id] then
           if c.id ~= "" then seen_ids[c.id] = true end
@@ -2399,6 +2502,35 @@ end
 
 -- Panel actions ---------------------------------------------------------------
 
+local function remove_book_from_shelf(bid)
+  bid = trim(bid)
+  local rec = state.books[bid]
+  if not rec then return nil end
+  local title = rec.title
+  if is_active() and state.book_id == bid then
+    halt(false)
+  end
+  state.books[bid] = nil
+  state.book_cache[bid] = nil
+  for _, slot in pairs(state.speaker_bookmarks) do
+    if type(slot) == "table" then
+      if type(slot.positions) == "table" then
+        slot.positions[bid] = nil
+      end
+      if slot.last_book_id == bid then
+        slot.last_book_id = ""
+      end
+    end
+  end
+  if state.last_book_id == bid then
+    local rest = sorted_saved_books(false)
+    state.last_book_id = rest[1] and rest[1].id or ""
+  end
+  save_storage()
+  update_status_badge()
+  return title
+end
+
 function panel_action(req)
   req = type(req) == "table" and req or {}
   local action = trim(req.action)
@@ -2449,9 +2581,694 @@ function panel_action(req)
       }
     end
     return { message = "Шаг устарел. Нажмите кнопку ещё раз." }
+  elseif action == "manage-shelf" then
+    if step == "" then
+      local saved = sorted_saved_books(false)
+      if #saved == 0 then
+        return { message = "На полке пока нет сохранённых книг." }
+      end
+      local opts = {}
+      for i = 1, math.min(#saved, 100) do
+        local rec = saved[i]
+        local pct = saved_book_pct(rec)
+        local star = rec.liked == true and "★ " or ""
+        local lbl = string.format("%s%s (%d%% · гл. %d)", star, clip_utf8(rec.title, 70), pct, tonumber(rec.chapter) or 1)
+        opts[#opts + 1] = { value = rec.id, label = lbl }
+      end
+      return {
+        message = "Выберите книгу с полки, чтобы сбросить прогресс, отметить избранным или удалить.",
+        prompt = {
+          step = "pick-book",
+          type = "select",
+          label = "Книга на полке",
+          options = arr(opts),
+        },
+      }
+    elseif step == "pick-book" then
+      local bid = trim(req.value)
+      local rec = state.books[bid]
+      if not rec then
+        return { message = "Книга не найдена на полке." }
+      end
+      local opts = {
+        { value = "reset:" .. bid, label = "Сбросить прогресс на главу 1" },
+        {
+          value = (rec.liked == true and "unlike:" or "like:") .. bid,
+          label = rec.liked == true and "Убрать из избранного" or "Добавить в избранное",
+        },
+        { value = "remove:" .. bid, label = "Удалить книгу с полки" },
+      }
+      return {
+        message = "«" .. rec.title .. "» — глава " .. tostring(rec.chapter or 1)
+          .. ", " .. tostring(saved_book_pct(rec)) .. "%. Выберите действие.",
+        prompt = {
+          step = "shelf-op",
+          type = "select",
+          label = "Действие для книги",
+          options = arr(opts),
+        },
+      }
+    elseif step == "shelf-op" then
+      local op_kind, bid = trim(req.value):match("^([a-z]+):(%d+)$")
+      local rec = bid and state.books[bid] or nil
+      if not op_kind or not rec then
+        return { message = "Книга не найдена на полке." }
+      end
+      local title = rec.title
+      if op_kind == "reset" then
+        if is_active() and state.book_id == bid then
+          halt(false)
+        end
+        rec.chapter = 1
+        rec.pos = 0
+        rec.pct = 0
+        rec.updated_at = jarvis.now()
+        for _, slot in pairs(state.speaker_bookmarks) do
+          if type(slot) == "table" and type(slot.positions) == "table" then
+            slot.positions[bid] = nil
+          end
+        end
+        save_storage()
+        update_status_badge()
+        return { message = "Прогресс книги «" .. title .. "» сброшен на начало (глава 1)." }
+      elseif op_kind == "like" or op_kind == "unlike" then
+        rec.liked = (op_kind == "like")
+        rec.updated_at = jarvis.now()
+        save_storage()
+        return {
+          message = rec.liked and ("Добавил «" .. title .. "» в избранное.")
+            or ("Убрал «" .. title .. "» из избранного."),
+        }
+      elseif op_kind == "remove" then
+        local removed_title = remove_book_from_shelf(bid)
+        if not removed_title then
+          return { message = "Книга не найдена на полке." }
+        end
+        return { message = "Удалил «" .. removed_title .. "» с полки." }
+      end
+      return { message = "Неизвестное действие с полкой." }
+    end
+    return { message = "Шаг устарел. Нажмите кнопку ещё раз." }
   end
 
   error("Неизвестное действие: " .. action)
+end
+
+-- Live settings page & Home screen widget (YaJarvis 0.11.9+) ------------------
+
+local function current_sleep_summary(now)
+  now = now or jarvis.now()
+  if state.sleep_end_of_chapter then
+    return "до конца главы"
+  end
+  if (state.sleep_until_ms or 0) > now then
+    return "через " .. format_duration((state.sleep_until_ms - now) / 1000)
+  end
+  return nil
+end
+
+local function current_book_overview()
+  sync_live_audio_pos()
+  local active = is_active() and state.book_id ~= ""
+  local bid = active and state.book_id or state.last_book_id
+  if bid == "" then
+    local saved = sorted_saved_books(false)
+    bid = saved[1] and saved[1].id or ""
+  end
+  if bid == "" then return nil end
+
+  local rec = state.books[bid]
+  local cached = state.book_cache[bid]
+  local bd = cached and cached.data or nil
+  local title = (bd and bd.title ~= "" and bd.title)
+    or (rec and rec.title ~= "" and rec.title)
+    or (active and state.track.Album ~= "" and state.track.Album)
+    or ("Книга #" .. bid)
+  local author = (bd and bd.author) or (rec and rec.author) or ""
+  local reader = (bd and bd.reader) or (rec and rec.reader) or ""
+  local ch = active and state.chapter_idx or (rec and tonumber(rec.chapter) or 1)
+  local pos = active and (state.pos or 0) or (rec and tonumber(rec.pos) or 0)
+  local ch_total = (bd and type(bd.chapters) == "table" and #bd.chapters)
+    or (rec and tonumber(rec.chapter_count) or 0)
+
+  local total_pos, total_dur = compute_book_total_pos(bd, ch, pos)
+  local pct
+  local rem_book = nil
+  if total_pos ~= nil and total_dur ~= nil and total_dur > 0 then
+    pct = compute_book_progress_pct(bd, ch, pos)
+    rem_book = math.max(0, total_dur - total_pos)
+  else
+    pct = saved_book_pct(rec)
+    local est_dur = rec and tonumber(rec.total_duration) or 0
+    if est_dur > 0 then
+      total_dur = est_dur
+      total_pos = est_dur * pct / 100
+      rem_book = math.max(0, est_dur - total_pos)
+    end
+  end
+  local ch_dur = active and ((state.dur and state.dur > 0) and state.dur or (state.track.Duration or 0))
+    or (bd and bd.chapters and bd.chapters[ch] and tonumber(bd.chapters[ch].duration) or 0)
+  local rem_ch = ch_dur > 0 and math.max(0, ch_dur - pos) or nil
+
+  return {
+    id = bid,
+    active = active,
+    title = title,
+    author = author,
+    reader = reader,
+    chapter = math.max(1, math.floor(tonumber(ch) or 1)),
+    chapters = math.max(0, math.floor(tonumber(ch_total) or 0)),
+    pos = math.max(0, tonumber(pos) or 0),
+    dur = math.max(0, tonumber(ch_dur) or 0),
+    total_pos = total_pos,
+    total_dur = total_dur,
+    rem_book = rem_book,
+    rem_ch = rem_ch,
+    pct = clamp(math.floor(tonumber(pct) or 0), 0, 100),
+    liked = rec ~= nil and rec.liked == true,
+  }
+end
+
+function page_render(req)
+  req = type(req) == "table" and req or {}
+  local vals = type(req.values) == "table" and req.values or {}
+  local fields = {}
+  local now = jarvis.now()
+  local ov = current_book_overview()
+
+  local raw_disp = trim(vals.clock_display)
+  local disp_mode
+  if raw_disp == "" then
+    disp_mode = cfg.clock_display_mode
+  else
+    disp_mode = CLOCK_DISPLAY_MODES[raw_disp] or ""
+  end
+
+  if disp_mode == "off" then
+    fields.clock_display = {
+      hint = "Во время аудиокниги на экране колонки останутся обычные часы.",
+    }
+    fields.clock_show_chapter = { hidden = true }
+  else
+    local preview = nil
+    if ov then
+      if disp_mode == "total_remaining" and ov.rem_book then
+        preview = "для «" .. ov.title .. "»: осталось " .. format_duration(ov.rem_book)
+      elseif disp_mode == "total_elapsed" and ov.total_pos then
+        preview = "для «" .. ov.title .. "»: прошло " .. format_duration(ov.total_pos)
+      elseif disp_mode == "remaining" and ov.rem_ch then
+        preview = "для текущей главы: осталось " .. format_duration(ov.rem_ch)
+      elseif disp_mode == "elapsed" then
+        preview = "для текущей главы: прошло " .. format_duration(ov.pos)
+      end
+    end
+    if preview then
+      fields.clock_display = {
+        hint = "Сейчас " .. preview .. ". Настраивается отдельно от общей настройки для музыки.",
+      }
+    end
+    local ch_example = (ov and ov.chapters > 0) and format_chapter_banner(ov.chapter, ov.chapters) or "2-16"
+    fields.clock_show_chapter = {
+      hidden = false,
+      hint = "Показывает номер главы (сейчас " .. ch_example .. ") на 3 секунды при запуске, возобновлении и смене главы, без постоянного мельтешения.",
+    }
+  end
+
+  local sleep_txt = current_sleep_summary(now)
+  if sleep_txt then
+    fields.default_sleep_min = {
+      hint = "Сейчас активен таймер сна (" .. sleep_txt .. "). Настройка задаёт автовыключение по умолчанию при каждом запуске (0 — выкл.).",
+    }
+  end
+
+  -- Подсказка чтецов с полки без сетевых запросов
+  local readers = {}
+  local seen_readers = {}
+  for _, rec in ipairs(sorted_saved_books(false)) do
+    for part in tostring(rec.reader or ""):gmatch("[^,]+") do
+      local r = trim(part)
+      if r ~= "" and not seen_readers[r] then
+        seen_readers[r] = true
+        readers[#readers + 1] = r
+        if #readers >= 5 then break end
+      end
+    end
+    if #readers >= 5 then break end
+  end
+  if #readers > 0 then
+    fields.preferred_reader = {
+      hint = "Чтецы с вашей полки: " .. table.concat(readers, ", ") .. ". Озвучки указанного чтеца поднимаются выше в поиске.",
+    }
+  end
+
+  local sp_names = {}
+  local sp_count = 0
+  for sid, slot in pairs(state.speaker_bookmarks) do
+    if type(slot) == "table" then
+      sp_count = sp_count + 1
+      if #sp_names < 4 then
+        sp_names[#sp_names + 1] = trim(slot.name) ~= "" and trim(slot.name) or sid
+      end
+    end
+  end
+  local sp_enabled = cfg.speaker_bookmarks
+  if vals.speaker_bookmarks ~= nil then
+    sp_enabled = vals.speaker_bookmarks == true
+  end
+  if sp_count > 0 then
+    fields.speaker_bookmarks = {
+      hint = "Сохранены закладки по голосу (" .. tostring(sp_count) .. "): " .. table.concat(sp_names, ", ") .. ".",
+    }
+  elseif sp_enabled then
+    fields.speaker_bookmarks = {
+      hint = "Раздельные закладки включены. Появятся после первой голосовой команды от узнанного члена семьи.",
+    }
+  end
+
+  return { fields = fields }
+end
+
+local function partition_widget_shelf(ov)
+  local all = sorted_saved_books(false)
+  local unfinished = {}
+  local finished = {}
+  for _, rec in ipairs(all) do
+    local is_cur = ov and ov.active and rec.id == ov.id
+    local bpct = is_cur and ov.pct or saved_book_pct(rec)
+    if (not is_cur) and bpct >= 99 then
+      finished[#finished + 1] = rec
+    else
+      unfinished[#unfinished + 1] = rec
+    end
+  end
+  if #finished == 0 then
+    state.widget_show_finished = false
+  end
+  return all, unfinished, finished
+end
+
+local function build_reading_widget_view()
+  local now = jarvis.now()
+  local ov = current_book_overview()
+  if not ov then
+    state.widget_delete_mode = false
+    state.widget_confirm_delete_id = ""
+    state.widget_show_finished = false
+    return {
+      title = "Книга в ухе",
+      subtitle = "knigavuhe.org",
+      badge = "Полка пуста",
+      blocks = {
+        {
+          type = "text",
+          text = "Скажите «Джарвис, включи книгу …» или добавьте книгу по ссылке в настройках плагина.",
+          muted = true,
+        },
+      },
+    }
+  end
+
+  local shelf_all, shelf_unfinished, shelf_finished = partition_widget_shelf(ov)
+  local finished_count = #shelf_finished
+
+  -- Режим удаления книг с полки (Вариант А: выбор книги -> подтверждение -> возврат)
+  if state.widget_delete_mode then
+    local confirm_id = trim(state.widget_confirm_delete_id)
+    local confirm_rec = confirm_id ~= "" and state.books[confirm_id] or nil
+    if confirm_rec then
+      return {
+        title = "Убрать книгу с полки?",
+        subtitle = clip_utf8(confirm_rec.title, 120),
+        badge = "Удаление",
+        accent = "bad",
+        blocks = {
+          {
+            type = "text",
+            text = "Книга «" .. clip_utf8(confirm_rec.title, 100)
+              .. "» и сохранённая позиция чтения будут удалены с полки.",
+          },
+          {
+            type = "actions",
+            items = {
+              { label = "Да, удалить", action = "delete-confirm", payload = { id = confirm_rec.id }, danger = true },
+              { label = "Отмена", action = "delete-cancel", primary = true },
+            },
+          },
+        },
+      }
+    end
+    state.widget_confirm_delete_id = ""
+
+    local del_list = (state.widget_show_finished or #shelf_unfinished == 0) and shelf_all or shelf_unfinished
+    local del_blocks = {}
+    local shown = 0
+    for i = 1, #del_list do
+      local rec = del_list[i]
+      if rec.id:match("^%d+$") and #rec.id <= 26 then
+        local is_cur = ov.active and rec.id == ov.id
+        local bpct = is_cur and ov.pct or saved_book_pct(rec)
+        local pct_suffix = bpct >= 99 and " · 100%" or (" · " .. tostring(bpct) .. "%")
+        del_blocks[#del_blocks + 1] = {
+          type = "actions",
+          items = {
+            {
+              label = "✕ " .. clip_utf8(rec.title, 34) .. pct_suffix,
+              action = "delete-pick",
+              payload = { id = rec.id },
+              danger = true,
+            },
+          },
+        }
+        shown = shown + 1
+        if shown >= 6 then break end
+      end
+    end
+    local footer = {
+      { label = "Готово", action = "delete-done", primary = true },
+    }
+    if finished_count > 0 and #shelf_unfinished > 0 then
+      footer[#footer + 1] = {
+        label = state.widget_show_finished
+          and "Скрыть прослушанные"
+          or ("Показать прослушанные (" .. tostring(finished_count) .. ")"),
+        action = "toggle-finished",
+      }
+    end
+    del_blocks[#del_blocks + 1] = { type = "actions", items = arr(footer) }
+    return {
+      title = "Убрать книги с полки",
+      subtitle = "Нажмите на книгу, чтобы удалить её из списка",
+      badge = "Удаление",
+      accent = "bad",
+      blocks = arr(del_blocks),
+    }
+  end
+
+  local badge = "На полке"
+  local accent = "acc"
+  if ov.active then
+    if is_playing() then
+      badge = "Читает"
+      accent = "ok"
+    elseif state.phase == "paused" then
+      badge = "Пауза"
+      accent = "warn"
+    end
+  end
+
+  local subtitle = book_author_line(ov.author, ov.reader, nil)
+  if subtitle == "" then subtitle = "Книга в ухе" end
+
+  local ch_label = ov.chapters > 0
+    and ("Глава " .. tostring(ov.chapter) .. " из " .. tostring(ov.chapters))
+    or ("Глава " .. tostring(ov.chapter))
+  local sleep_txt = ov.active and current_sleep_summary(now) or nil
+  if sleep_txt then
+    ch_label = ch_label .. " · сон " .. sleep_txt
+  end
+
+  local prog_hint = tostring(ov.pct) .. "%"
+  if ov.rem_book and ov.rem_book > 0 then
+    prog_hint = prog_hint .. " · осталось " .. format_duration(ov.rem_book)
+  elseif ov.pct >= 99 then
+    prog_hint = "Прослушано"
+  end
+
+  local blocks = {
+    {
+      type = "progress",
+      label = ch_label,
+      value = ov.pct,
+      max = 100,
+      hint = prog_hint,
+      tone = accent,
+    },
+  }
+
+  -- Ряд 1: Пауза/Продолжить, Пред./След. глава, В избранное (справа)
+  local row_playback = {}
+  if ov.active and is_playing() then
+    row_playback[#row_playback + 1] = { label = "Пауза", action = "pause", primary = true }
+  else
+    row_playback[#row_playback + 1] = { label = "Продолжить", action = "resume", primary = true }
+  end
+  row_playback[#row_playback + 1] = { label = "◀ Пред.", action = "prev-chapter" }
+  row_playback[#row_playback + 1] = { label = "След. ▶", action = "next-chapter" }
+  row_playback[#row_playback + 1] = {
+    label = ov.liked and "★ В избр." or "☆ В избр.",
+    action = "toggle-like",
+  }
+  blocks[#blocks + 1] = { type = "actions", items = arr(row_playback) }
+
+  -- Ряд 2: Таймер сна
+  local row_sleep = {}
+  if sleep_txt then
+    row_sleep[#row_sleep + 1] = { label = "+15 мин", action = "sleep-add" }
+    if not state.sleep_end_of_chapter then
+      row_sleep[#row_sleep + 1] = { label = "До конца главы", action = "sleep-chapter" }
+    end
+    row_sleep[#row_sleep + 1] = { label = "Сон: отмена", action = "sleep-cancel", danger = true }
+  else
+    row_sleep[#row_sleep + 1] = { label = "Сон 15 мин", action = "sleep-add" }
+    row_sleep[#row_sleep + 1] = { label = "До конца главы", action = "sleep-chapter" }
+  end
+  blocks[#blocks + 1] = { type = "actions", items = arr(row_sleep) }
+
+  -- Интерактивный список книг полки (прослушанные >=99% скрываются автоматически)
+  local visible_shelf = state.widget_show_finished and shelf_all or shelf_unfinished
+  if #visible_shelf > 1 or (state.widget_show_finished and #visible_shelf >= 1) then
+    local shown = 0
+    for i = 1, #visible_shelf do
+      local rec = visible_shelf[i]
+      if rec.id:match("^%d+$") and #rec.id <= 26 then
+        local is_cur = ov.active and rec.id == ov.id
+        local bpct = is_cur and ov.pct or saved_book_pct(rec)
+        local bch = is_cur and ov.chapter or (tonumber(rec.chapter) or 1)
+        local hint_parts = {}
+        if rec.liked == true then hint_parts[#hint_parts + 1] = "★" end
+        hint_parts[#hint_parts + 1] = bpct >= 99 and "Прослушано" or (tostring(bpct) .. "%")
+        hint_parts[#hint_parts + 1] = "гл. " .. tostring(bch)
+        local short_auth = short_people_list(rec.author, 1)
+        if short_auth ~= "" then hint_parts[#hint_parts + 1] = short_auth end
+        blocks[#blocks + 1] = {
+          type = "toggle",
+          label = rec.title,
+          hint = table.concat(hint_parts, " · "),
+          action = "book-" .. rec.id,
+          checked = is_cur and is_playing(),
+        }
+        shown = shown + 1
+        if shown >= 5 then break end
+      end
+    end
+  end
+
+  -- Нижняя панель полки: показать/скрыть прослушанные (только если они есть) + режим удаления
+  local row_shelf = {}
+  if finished_count > 0 then
+    row_shelf[#row_shelf + 1] = {
+      label = state.widget_show_finished
+        and "Скрыть прослушанные"
+        or ("Показать прослушанные (" .. tostring(finished_count) .. ")"),
+      action = "toggle-finished",
+    }
+  end
+  if #shelf_all > 0 then
+    row_shelf[#row_shelf + 1] = { label = "Убрать книги", action = "delete-mode" }
+  end
+  if #row_shelf > 0 then
+    blocks[#blocks + 1] = { type = "actions", items = arr(row_shelf) }
+  end
+
+  return {
+    title = ov.title,
+    subtitle = subtitle,
+    badge = badge,
+    accent = accent,
+    blocks = arr(blocks),
+  }
+end
+
+function widget_render(req)
+  return build_reading_widget_view()
+end
+
+function widget_action(req)
+  req = type(req) == "table" and req or {}
+  local act = trim(req.action)
+  local msg = ""
+
+  if act == "pause" then
+    if is_playing() then
+      halt(true)
+      msg = "Поставил книгу на паузу"
+    else
+      msg = "Книга уже на паузе"
+    end
+  elseif act == "resume" then
+    local ok, res = pcall(music, { op = "resume" })
+    if ok then
+      local ov = current_book_overview()
+      msg = ov and ("Продолжаю «" .. ov.title .. "»") or "Продолжаю книгу"
+    else
+      msg = tostring(res)
+    end
+  elseif act == "prev-chapter" then
+    local ok, tr
+    if state.book_id == "" then
+      local ov = current_book_overview()
+      if not ov then
+        msg = "На полке нет книг"
+      else
+        local target_ch = math.max(1, (ov.chapter or 1) - 1)
+        ok, tr = pcall(open_and_play_book, ov.id, target_ch, 0, false)
+        msg = ok and ("Включил: " .. tr.Title) or tostring(tr)
+      end
+    else
+      ok, tr = pcall(advance_chapter, -1, true)
+      if ok then
+        msg = tr and ("Включил: " .. tr.Title) or "Это первая глава"
+      else
+        msg = tostring(tr)
+      end
+    end
+  elseif act == "next-chapter" then
+    local ok, tr
+    if state.book_id == "" then
+      local ov = current_book_overview()
+      if not ov then
+        msg = "На полке нет книг"
+      else
+        local target_ch = (ov.chapter or 1) + 1
+        if ov.chapters > 0 and target_ch > ov.chapters then target_ch = ov.chapters end
+        ok, tr = pcall(open_and_play_book, ov.id, target_ch, 0, false)
+        msg = ok and ("Включил: " .. tr.Title) or tostring(tr)
+      end
+    else
+      ok, tr = pcall(advance_chapter, 1, true)
+      if ok then
+        msg = tr and ("Включил: " .. tr.Title) or "Книга дослушана"
+      else
+        msg = tostring(tr)
+      end
+    end
+  elseif act == "play-book" then
+    local bid = type(req.payload) == "table" and trim(req.payload.id) or ""
+    if bid == "" then
+      msg = "Не указана книга для запуска"
+    else
+      local ok, tr, bd = pcall(open_and_play_book, bid, nil, nil, false)
+      if ok then
+        local title = (bd and bd.title) or (tr and tr.Album) or ("Книга #" .. bid)
+        msg = "Включаю «" .. title .. "»"
+      else
+        msg = tostring(tr)
+      end
+    end
+  elseif act:match("^book%-(%d+)$") then
+    local bid = act:match("^book%-(%d+)$")
+    local want_on = type(req.payload) ~= "table" or req.payload.checked ~= false
+    if want_on then
+      if state.phase == "paused" and state.book_id == bid then
+        local ok, err = pcall(music, { op = "resume" })
+        local ov = current_book_overview()
+        msg = ok and (ov and ("Продолжаю «" .. ov.title .. "»") or "Продолжаю книгу") or tostring(err)
+      else
+        local ok, tr, bd = pcall(open_and_play_book, bid, nil, nil, false)
+        if ok then
+          local title = (bd and bd.title) or (tr and tr.Album) or ("Книга #" .. bid)
+          msg = "Включаю «" .. title .. "»"
+        else
+          msg = tostring(tr)
+        end
+      end
+    else
+      if is_playing() and state.book_id == bid then
+        halt(true)
+        msg = "Поставил книгу на паузу"
+      else
+        msg = "Книга уже на паузе"
+      end
+    end
+  elseif act == "sleep-add" then
+    if not is_active() then
+      msg = "Сначала включите книгу"
+    else
+      local now = jarvis.now()
+      local base = (state.sleep_until_ms and state.sleep_until_ms > now) and state.sleep_until_ms or now
+      local added = math.min(base + 15 * 60 * 1000, now + 180 * 60 * 1000)
+      state.sleep_end_of_chapter = false
+      state.sleep_until_ms = added
+      state.sleep_is_auto = false
+      msg = "Таймер сна: через " .. format_duration((added - now) / 1000)
+    end
+  elseif act == "sleep-chapter" then
+    if not is_active() then
+      msg = "Сначала включите книгу"
+    else
+      state.sleep_until_ms = 0
+      state.sleep_end_of_chapter = true
+      state.sleep_is_auto = false
+      msg = "Остановлю книгу в конце главы"
+    end
+  elseif act == "sleep-cancel" then
+    state.sleep_until_ms = 0
+    state.sleep_end_of_chapter = false
+    state.sleep_is_auto = false
+    msg = "Таймер сна отменён"
+  elseif act == "toggle-finished" then
+    state.widget_show_finished = not state.widget_show_finished
+    msg = state.widget_show_finished and "Показаны прослушанные книги" or "Прослушанные книги скрыты"
+  elseif act == "delete-mode" then
+    if book_count_all() == 0 then
+      msg = "На полке нет книг"
+    else
+      state.widget_delete_mode = true
+      state.widget_confirm_delete_id = ""
+    end
+  elseif act == "delete-done" then
+    state.widget_delete_mode = false
+    state.widget_confirm_delete_id = ""
+  elseif act == "delete-pick" then
+    local bid = type(req.payload) == "table" and trim(req.payload.id) or ""
+    if bid ~= "" and state.books[bid] then
+      state.widget_delete_mode = true
+      state.widget_confirm_delete_id = bid
+    else
+      msg = "Книга не найдена"
+    end
+  elseif act == "delete-cancel" then
+    state.widget_confirm_delete_id = ""
+  elseif act == "delete-confirm" then
+    local bid = type(req.payload) == "table" and trim(req.payload.id) or trim(state.widget_confirm_delete_id)
+    local removed_title = remove_book_from_shelf(bid)
+    state.widget_confirm_delete_id = ""
+    state.widget_delete_mode = false
+    if removed_title then
+      msg = "Удалил «" .. removed_title .. "» с полки"
+    else
+      msg = "Книга не найдена"
+    end
+  elseif act == "toggle-like" then
+    local ov = current_book_overview()
+    if not ov then
+      msg = "На полке нет книг"
+    else
+      local rec = state.books[ov.id]
+      if rec then
+        rec.liked = not (rec.liked == true)
+        rec.updated_at = jarvis.now()
+        save_storage()
+        msg = rec.liked and "Добавил в избранное" or "Убрал из избранного"
+      end
+    end
+  else
+    msg = "Неизвестное действие"
+  end
+
+  local view = build_reading_widget_view()
+  view.message = msg
+  return view
 end
 
 -- LLM tools -------------------------------------------------------------------
@@ -2550,19 +3367,31 @@ local tools = {
       },
       required = { "action" },
     },
-    handler = function(args)
+    handler = function(args, ctx)
       args = type(args) == "table" and args or {}
+      local sid = extract_speaker(ctx)
       local act = trim(args.action)
       if act == "list" or act == "favorites" then
         local list = sorted_saved_books(act == "favorites")
         if #list == 0 then
           return act == "favorites" and "В избранном пока нет аудиокниг." or "На полке пока нет аудиокниг."
         end
+        local sp_last = (cfg.speaker_bookmarks and sid) and (state.speaker_bookmarks[sid] and trim(state.speaker_bookmarks[sid].last_book_id) or "") or ""
+        if sp_last ~= "" then
+          table.sort(list, function(a, b)
+            if a.id == sp_last and b.id ~= sp_last then return true end
+            if b.id == sp_last and a.id ~= sp_last then return false end
+            return (tonumber(a.updated_at) or 0) > (tonumber(b.updated_at) or 0)
+          end)
+        end
         local lines = {}
         for i = 1, math.min(#list, 8) do
           local b = list[i]
+          local bm = sid and get_speaker_bookmark(sid, b.id) or nil
+          local ch = bm and bm.chapter or b.chapter
+          local pct = bm and bm.pct or saved_book_pct(b)
           lines[#lines + 1] = tostring(i) .. ". " .. b.title
-            .. " — глава " .. tostring(b.chapter) .. ", " .. tostring(saved_book_pct(b)) .. "% (ID " .. b.id .. ")"
+            .. " — глава " .. tostring(ch) .. ", " .. tostring(pct) .. "% (ID " .. b.id .. ")"
         end
         return table.concat(lines, ". ")
       elseif act == "popular" or act == "new" then
@@ -2609,17 +3438,29 @@ local tools = {
       },
       required = { "action" },
     },
-    handler = function(args)
+    handler = function(args, ctx)
       args = type(args) == "table" and args or {}
+      local sid, sname = extract_speaker(ctx)
       local act = trim(args.action)
       local val = tonumber(args.value)
       if act == "status" then
-        return status_speech()
+        return status_speech(sid)
       elseif act == "pause" then
         halt(true)
         return "Поставил аудиокнигу на паузу."
       elseif act == "resume" then
-        local ok, r = pcall(music, { op = "resume" })
+        local ok, r
+        if state.phase == "paused" and state.book_id ~= ""
+          and (not cfg.speaker_bookmarks or not sid or state.active_speaker_id == sid)
+        then
+          ok, r = pcall(music, { op = "resume" })
+        elseif cfg.speaker_bookmarks and sid then
+          local target, is_personal = last_book_id_for_speaker(sid)
+          if target == "" then return "Нет книги для продолжения." end
+          ok, r = pcall(open_and_play_book, target, nil, nil, false, sid, sname, not is_personal)
+        else
+          ok, r = pcall(music, { op = "resume" })
+        end
         if not ok then return tostring(r) end
         close_dialog_after_reply()
         return "Продолжаю аудиокнигу."
@@ -2627,20 +3468,34 @@ local tools = {
         halt(false)
         return "Остановил аудиокнигу."
       elseif act == "next_chapter" then
-        local ok, tr = pcall(advance_chapter, 1, true)
+        local ok, tr
+        if state.book_id == "" and cfg.speaker_bookmarks and sid then
+          local target, is_personal = last_book_id_for_speaker(sid)
+          if target == "" then return "Сейчас книга не играет." end
+          ok, tr = pcall(open_and_play_book, target, nil, nil, false, sid, sname, not is_personal)
+        else
+          ok, tr = pcall(advance_chapter, 1, true)
+        end
         if not ok then return tostring(tr) end
         if tr then close_dialog_after_reply() end
         return tr and ("Включил: " .. tr.Title .. ".") or "Книга дослушана."
       elseif act == "prev_chapter" then
-        local ok, tr = pcall(advance_chapter, -1, true)
+        local ok, tr
+        if state.book_id == "" and cfg.speaker_bookmarks and sid then
+          local target, is_personal = last_book_id_for_speaker(sid)
+          if target == "" then return "Сейчас книга не играет." end
+          ok, tr = pcall(open_and_play_book, target, nil, nil, false, sid, sname, not is_personal)
+        else
+          ok, tr = pcall(advance_chapter, -1, true)
+        end
         if not ok then return tostring(tr) end
         if tr then close_dialog_after_reply() end
         return tr and ("Включил: " .. tr.Title .. ".") or "Это первая глава."
       elseif act == "goto_chapter" then
-        local target = state.book_id ~= "" and state.book_id or state.last_book_id
+        local target = state.book_id ~= "" and state.book_id or (last_book_id_for_speaker(sid))
         if target == "" then return "Сначала выберите книгу." end
         if not val or val < 1 then return "Укажите номер главы начиная с 1." end
-        local ok, tr = pcall(open_and_play_book, target, val, 0, false)
+        local ok, tr = pcall(open_and_play_book, target, val, 0, false, sid, sname, false)
         if not ok then return tostring(tr) end
         close_dialog_after_reply()
         return "Включил: " .. tr.Title .. "."
@@ -2683,5 +3538,8 @@ return {
   volume = volume,
   command = command,
   panel_action = panel_action,
+  page_render = page_render,
+  widget_render = widget_render,
+  widget_action = widget_action,
   tools = tools,
 }
