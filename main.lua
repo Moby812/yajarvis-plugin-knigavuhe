@@ -796,9 +796,16 @@ local function parse_book_data_json(raw, fallback_id)
 
   if type(err_val) == "table" then
     local msg = trim(err_val.message or err_val.error or "")
+    if msg:lower() == "no book files" then
+      error("Книга недоступна на knigavuhe.org (заблокирована правообладателем)")
+    end
     error(msg ~= "" and ("Книга в ухе: " .. msg) or "Книга в ухе вернула ошибку")
   elseif type(err_val) == "string" and trim(err_val) ~= "" then
-    error("Книга в ухе: " .. trim(err_val))
+    local msg = trim(err_val)
+    if msg:lower() == "no book files" then
+      error("Книга недоступна на knigavuhe.org (заблокирована правообладателем)")
+    end
+    error("Книга в ухе: " .. msg)
   elseif type(err_val) == "number" and err_val ~= 0 then
     error("Книга в ухе: ошибка " .. tostring(err_val))
   end
@@ -859,6 +866,9 @@ local function parse_book_data_json(raw, fallback_id)
   end
 
   if #chapters == 0 then
+    if book.blocked == true then
+      error("Книга «" .. title .. "» недоступна на knigavuhe.org (заблокирована правообладателем)")
+    end
     if has_litres or book.has_litres == true then
       error("Книга «" .. title .. "» недоступна для прослушивания (только на ЛитРес)")
     end
@@ -1017,6 +1027,16 @@ local function parse_listing_html(html)
     end
 
     if href and href ~= "" then
+      local paid_link = href:find("/paid/", 1, true) ~= nil
+      local card_litres = is_litres or paid_link
+      local is_desktop_card = chunk:find("bookitem_right", 1, true) ~= nil
+        or chunk:find("bookitem_about", 1, true) ~= nil
+      local has_stats = chunk:find("-views", 1, true) ~= nil
+        or chunk:find("-comments", 1, true) ~= nil
+        or chunk:find("-likes", 1, true) ~= nil
+        or chunk:find("-dislikes", 1, true) ~= nil
+      local is_blocked = is_desktop_card and (not card_litres) and (not has_stats)
+
       local title = strip_tags(title_html or "")
       -- Обложка
       local cover = ""
@@ -1078,7 +1098,8 @@ local function parse_listing_html(html)
           genre = genre,
           cover = cover,
           duration_text = duration_text,
-          is_litres = is_litres,
+          is_litres = card_litres,
+          is_blocked = is_blocked,
         }
       end
     end
@@ -1089,7 +1110,7 @@ end
 local function filter_and_sort_cards(cards, reader_filter)
   local available = {}
   for _, c in ipairs(cards) do
-    if not c.is_litres then
+    if not c.is_litres and not c.is_blocked then
       available[#available + 1] = c
     end
   end
@@ -1774,11 +1795,19 @@ local function search_and_play(query, reader_filter, speaker_id, speaker_name)
 
   local cards = api_search_books(q, reader_filter)
   if #cards == 0 then
-    error("На knigavuhe.org ничего не найдено по запросу «" .. q .. "»")
+    error("На knigavuhe.org нет доступных аудиокниг по запросу «" .. q .. "»")
   end
-  local first = cards[1]
-  local target = first.id ~= "" and first.id or ("path:" .. first.path)
-  return open_and_play_book(target, nil, nil, false, speaker_id, speaker_name, false)
+  local last_err = nil
+  for i = 1, math.min(#cards, 3) do
+    local c = cards[i]
+    local target = c.id ~= "" and c.id or ("path:" .. c.path)
+    local ok, tr, bd = pcall(open_and_play_book, target, nil, nil, false, speaker_id, speaker_name, false)
+    if ok then
+      return tr, bd
+    end
+    last_err = tr
+  end
+  error(tostring(last_err or ("Не удалось запустить книгу по запросу «" .. q .. "»")))
 end
 
 -- Voice command & number parsing ----------------------------------------------

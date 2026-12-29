@@ -278,6 +278,40 @@ local desktop_html = [[
         <span class="bookitem_icon -time"></span>
         <span class="bookitem_meta_time">52 часа 10 минут</span>
       </div>
+      <div class="bookitem_meta_block">
+        <span class="bookitem_icon -views"></span>
+        <span class="bookitem_meta_label -not_last">12 345</span>
+      </div>
+    </div>
+  </div>
+</div>
+<div class="bookitem">
+  <a class="bookitem_cover" href="/book/kak-priruchit-drakona-1/">
+    <img class="bookitem_cover_img" src="https://s5.knigavuhe.org/1/covers/21373/1-1.jpg?v=2" />
+  </a>
+  <div class="bookitem_right">
+    <div class="bookitem_name">
+      <a href="/book/kak-priruchit-drakona-1/" class="bookitem_name">Как приручить дракона</a>
+    </div>
+    <div class="bookitem_about">Заблокированная книга без статистики</div>
+    <div class="bookitem_meta">
+      <div class="bookitem_meta_block"><span class="bookitem_icon -reader"></span><a href="/reader/larionov/">Сергей Ларионов</a></div>
+      <div class="bookitem_meta_block"><span class="bookitem_icon -time"></span><span class="bookitem_meta_time">4 часа 59 минут</span></div>
+    </div>
+  </div>
+</div>
+<div class="bookitem">
+  <a class="bookitem_cover" href="/book/igra-za-prestol/">
+    <img class="bookitem_cover_img" src="https://s9.knigavuhe.org/1/covers/46074/1-1.jpg?v=1" />
+  </a>
+  <div class="bookitem_right">
+    <div class="bookitem_name">
+      <a href="/book/igra-za-prestol/" class="bookitem_name">Игра за престол</a>
+    </div>
+    <div class="bookitem_about">Доступная книга без просмотров, но с комментариями</div>
+    <div class="bookitem_meta">
+      <div class="bookitem_meta_block"><span class="bookitem_icon -reader"></span><a href="/reader/f/">Дмитрий Файнштейн</a></div>
+      <div class="bookitem_meta_block"><span class="bookitem_icon -comments"></span><span>12</span></div>
     </div>
   </div>
 </div>
@@ -315,18 +349,20 @@ local desktop_html = [[
 ]]
 
 local parsed = parse_listing_html(desktop_html)
-assert(#parsed == 4, "expected 4 raw cards, got " .. #parsed)
-assert(parsed[1].id == "11675", "slug book should extract id from cover: " .. tostring(parsed[1].id))
+assert(#parsed == 6, "expected 6 raw cards, got " .. #parsed)
+assert(parsed[1].id == "11675" and parsed[1].is_blocked == false, "slug book should extract id from cover: " .. tostring(parsed[1].id))
 assert(parsed[1].title == "Гарри Поттер & Методы", "unexpected title: " .. parsed[1].title)
 assert(parsed[1].author == "Элиезер Юдковский", "unexpected author: " .. parsed[1].author)
 assert(parsed[1].reader == "Александр Николенко, Омномном", "unexpected reader: " .. parsed[1].reader)
 assert(parsed[1].duration_text == "52 часа 10 минут")
-assert(parsed[2].id == "546" and parsed[2].title == "«Узник Азкабана»")
-assert(parsed[3].is_litres == true)
-assert(parsed[4].id == "1127" and parsed[4].author == "Имодиум Генерал" and parsed[4].reader == "ravenhan")
+assert(parsed[2].id == "21373" and parsed[2].is_blocked == true, "blocked book without stats must be flagged")
+assert(parsed[3].id == "46074" and parsed[3].is_blocked == false, "book with comments but no views must stay available")
+assert(parsed[4].id == "546" and parsed[4].title == "«Узник Азкабана»")
+assert(parsed[5].is_litres == true)
+assert(parsed[6].id == "1127" and parsed[6].author == "Имодиум Генерал" and parsed[6].reader == "ravenhan")
 
 local filtered = filter_and_sort_cards(parsed, "Клюквин")
-assert(#filtered == 3, "LitRes card should be filtered out")
+assert(#filtered == 4, "LitRes and blocked cards should be filtered out, got " .. #filtered)
 assert(filtered[1].id == "546", "preferred reader should be boosted first")
 
 -- 2. Book data JSON parser tests (including sentinel null, errors, LitRes)
@@ -349,6 +385,9 @@ assert(bd.cover == "https://s5.knigavuhe.org/1/covers/5230/3.jpg")
 
 local ok_err, err_msg = pcall(parse_book_data_json, '[{"code":404,"message":"Route not found"}, null]', "999")
 assert(not ok_err and err_msg:find("Route not found", 1, true))
+
+local ok_nobook, nobook_msg = pcall(parse_book_data_json, '["no book files", null]', "21373")
+assert(not ok_nobook and nobook_msg:find("заблокирована правообладателем", 1, true), "unexpected blocked msg: " .. tostring(nobook_msg))
 
 local ok_litres, litres_msg = pcall(parse_book_data_json,
   '[null, {"result": {"init_data": {"id": 16572, "book": {"id": 16572, "name": "Война и мир"}, "playlist": [{"id": 1, "url": "https://www.litres.ru/book/123/", "error": 0}]}}}]',
@@ -644,7 +683,7 @@ init()
 flush_timers()
 assert(#async_fetches == 1 and async_fetches[1].url:find("/popular/", 1, true), "init should warm up /popular/ async")
 flush_async()
-assert(state.catalog_cache["/popular/"] and #state.catalog_cache["/popular/"].items == 3)
+assert(state.catalog_cache["/popular/"] and #state.catalog_cache["/popular/"].items == 4)
 local sync_before = sync_fetch_count
 local lib_async = music({ op = "library", args = { refresh = true } }).value
 assert(sync_fetch_count == sync_before, "library refresh with cache must not block on sync fetch")
@@ -820,8 +859,29 @@ init()
 assert(#timers_after == 0, "init without fetch_async must not schedule async warmup")
 local sync_before_compat = sync_fetch_count
 local lib_compat = music({ op = "library", args = { refresh = true } }).value
-assert(sync_fetch_count == sync_before_compat + 1 and #lib_compat.playlists >= 3)
+assert(sync_fetch_count == sync_before_compat + 1 and #lib_compat.playlists >= 4)
 jarvis.fetch_async = saved_fetch_async
+
+-- 18. search_and_play skips first unavailable voicing and plays the next working one
+local prev_fh = fetch_handler
+local blocked_search_html = [[
+<div class="bookitem"><a class="bookitem_cover" href="/book/21373-bad/"><img class="bookitem_cover_img" src="https://s5.knigavuhe.org/1/covers/21373/1.jpg"/></a>
+  <div class="bookitem_name"><a href="/book/21373-bad/" class="bookitem_name">Тест 1</a></div></div>
+<div class="bookitem"><a class="bookitem_cover" href="/book/5230-good/"><img class="bookitem_cover_img" src="https://s5.knigavuhe.org/1/covers/5230/1.jpg"/></a>
+  <div class="bookitem_name"><a href="/book/5230-good/" class="bookitem_name">Тест 2</a></div></div>
+]]
+fetch_handler = function(url)
+  if url:find("/search/", 1, true) then
+    return { ok = true, status = 200, body = blocked_search_html }
+  elseif url:find("/ajax/book_data/21373/", 1, true) then
+    return { ok = true, status = 200, body = '["no book files", null]' }
+  end
+  return prev_fh(url)
+end
+local fb_tr, fb_bd = search_and_play("редкий тест дракон")
+assert(fb_bd.id == "5230" and fb_tr.ID == "book:5230:1", "search_and_play must fall back to next playable voicing")
+halt(false)
+fetch_handler = prev_fh
 
 print("All knigavuhe plugin tests passed!")
 ]=]

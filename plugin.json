@@ -1,7 +1,7 @@
 {
   "id": "knigavuhe",
   "name": "Книга в ухе",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "description": "Аудиокниги с knigavuhe.org напрямую на колонке: поиск, главы, обложки, прогресс на часах, виджет на главной, сохранение позиции, умный возврат и голосовое управление.",
   "author": "Moby812",
   "homepage": "https://github.com/Moby812/yajarvis-plugin-knigavuhe",
